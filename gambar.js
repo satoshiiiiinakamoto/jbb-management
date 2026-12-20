@@ -19,27 +19,38 @@ const IDX = {
   dahi: 10, dagu: 152,
 };
 
+/* Angka di bawah ini dikalibrasi dari 9 foto hasil sulam VIALI:
+   tebal alis / lebar mata  = 0.154 sampai 0.204 (median 0.180)
+   penambahan tebal sulam   = +9% rata-rata dari alis asli, bukan dua kali lipat
+   posisi puncak            = 0.58 sampai 0.72 panjang alis (rata 0.67)
+   warna pigmen terukur     = #5f4339 sampai #977868, jauh lebih hangat dari hitam */
+const TEBAL_RASIO_MIN = 0.150;   // terhadap lebar mata
+const TEBAL_RASIO_MAX = 0.215;
+const TAMBAH_SULAM = 1.09;
+const KOMPENSASI_TEPI = 1.28;   // tepi atas memudar, jadi digambar sedikit lebih tebal       // sulam hanya menambah sekitar 9% dari alis asli
+
 const GAYA_ALIS = [
   { id: 'korea', nama: 'Natural Korea', ket: 'Lurus, tebal merata, ujung tumpul',
-    puncak: 0.030, tebal: 1.10, wPangkal: 0.94, wPuncak: 1.00, ekor: 0.88, naikEkor: 0.015, uPuncak: 0.66 },
+    puncak: 0.022, tebal: 1.04, wPangkal: 0.95, wPuncak: 1.00, ekor: 0.88, naikEkor: 0.014, uPuncak: 0.67 },
   { id: 'soft', nama: 'Soft Arch', ket: 'Lengkung halus, paling aman untuk semua bentuk wajah',
-    puncak: 0.060, tebal: 1.00, wPangkal: 0.86, wPuncak: 1.00, ekor: 0.96, naikEkor: 0, uPuncak: 0.64 },
+    puncak: 0.045, tebal: 1.00, wPangkal: 0.88, wPuncak: 1.00, ekor: 0.95, naikEkor: 0, uPuncak: 0.65 },
   { id: 'arch', nama: 'Classic Arch', ket: 'Puncak tegas, wajah terlihat lebih tirus',
-    puncak: 0.095, tebal: 0.94, wPangkal: 0.78, wPuncak: 1.00, ekor: 1.00, naikEkor: -0.012, uPuncak: 0.62 },
+    puncak: 0.072, tebal: 0.96, wPangkal: 0.80, wPuncak: 1.00, ekor: 1.00, naikEkor: -0.010, uPuncak: 0.63 },
   { id: 'scurve', nama: 'S-Curve', ket: 'Pangkal turun, puncak naik, ekor runcing',
-    puncak: 0.082, tebal: 0.94, wPangkal: 0.96, wPuncak: 0.88, ekor: 1.04, naikEkor: -0.030, uPuncak: 0.60 },
-  { id: 'bold', nama: 'Bold Ombre', ket: 'Tebal, pangkal lebih muda, badan pekat',
-    puncak: 0.050, tebal: 1.32, wPangkal: 0.80, wPuncak: 1.04, ekor: 0.94, naikEkor: 0, uPuncak: 0.65 },
+    puncak: 0.064, tebal: 0.96, wPangkal: 0.96, wPuncak: 0.90, ekor: 1.03, naikEkor: -0.024, uPuncak: 0.60 },
+  { id: 'bold', nama: 'Bold Ombre', ket: 'Paling tebal dan pekat, tetap dalam batas natural',
+    puncak: 0.038, tebal: 1.12, wPangkal: 0.84, wPuncak: 1.03, ekor: 0.93, naikEkor: 0, uPuncak: 0.66 },
   { id: 'tipis', nama: 'Slim Natural', ket: 'Tipis dan rapi, cocok untuk wajah kecil',
-    puncak: 0.066, tebal: 0.74, wPangkal: 0.82, wPuncak: 1.00, ekor: 0.99, naikEkor: 0, uPuncak: 0.64 },
+    puncak: 0.050, tebal: 0.90, wPangkal: 0.85, wPuncak: 1.00, ekor: 0.98, naikEkor: 0, uPuncak: 0.66 },
 ];
 
 const WARNA_ALIS = [
-  { id: 'coklat-gelap', nama: 'Coklat Gelap', hex: '#3a291f' },
-  { id: 'coklat', nama: 'Coklat', hex: '#59412f' },
-  { id: 'coklat-abu', nama: 'Coklat Abu', hex: '#4b4138' },
-  { id: 'hitam-soft', nama: 'Hitam Soft', hex: '#282220' },
+  { id: 'taupe', nama: 'Taupe Hangat', hex: '#8a6d5e' },
+  { id: 'coklat', nama: 'Coklat', hex: '#7a5c4e' },
+  { id: 'coklat-abu', nama: 'Coklat Abu', hex: '#6b5750' },
+  { id: 'gelap', nama: 'Coklat Gelap', hex: '#5f4339' },
 ];
+
 
 const GAYA_BULU = [
   { id: 'natural', nama: 'Natural', ket: 'Mengikuti bentuk mata asli, nyaris tidak kelihatan dipasang',
@@ -92,6 +103,12 @@ function acakTetap(benih) {
   let s = benih >>> 0;
   return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
 }
+function gelapkan(hex, f) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = Math.round(((n >> 16) & 255) * f), g2 = Math.round(((n >> 8) & 255) * f),
+        b = Math.round((n & 255) * f);
+  return '#' + [r, g2, b].map(v => v.toString(16).padStart(2, '0')).join('');
+}
 function warnaAlpha(hex, a) {
   const n = parseInt(hex.slice(1), 16);
   return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${jepit(a, 0, 1)})`;
@@ -116,10 +133,15 @@ function mappingAlis(P, sisi) {
   // ketebalan asli: jarak tegak rata-rata antara garis atas dan garis bawah
   let gap = 0;
   for (let i = 0; i < atas.length; i++) gap += Math.abs(bawah[i].y - atas[i].y);
-  const tebalAsli = Math.max(5, (gap / atas.length) * 1.15);
+  const tebalAlami = Math.max(4, gap / atas.length);
   // garis bawah alis asli jadi acuan tinggi, diturunkan sedikit supaya
   // alis baru benar-benar menutup bekas alis lama
-  const yBawah = bawah.reduce((s, p) => s + p.y, 0) / bawah.length + tebalAsli * 0.22;
+  const lebarMata = jarak(sDalam, sLuar);
+  // tebal sasaran: alis asli + 9%, ditahan di rentang yang terukur dari hasil nyata
+  const tebalAsli = Math.min(
+    Math.max(tebalAlami * TAMBAH_SULAM, lebarMata * TEBAL_RASIO_MIN),
+    lebarMata * TEBAL_RASIO_MAX) * KOMPENSASI_TEPI;
+  const yBawah = bawah.reduce((s, p) => s + p.y, 0) / bawah.length + tebalAlami * 0.34;
 
   const naikKe = (lewat, y) => {
     const dy = lewat.y - cuping.y;
@@ -144,18 +166,18 @@ function mappingAlis(P, sisi) {
   const u = jepit((jepit(uProy, 0.45, 0.80) + 0.64) / 2, 0.52, 0.72);
   const puncak = { x: pangkal.x + (ekor.x - pangkal.x) * u, y: yBawah };
 
-  return { pangkal, puncak, ekor, uPuncakWajah: u, tebalAsli, lebar: rentang,
-           pxPerMm: rentang / 50, yBawah,
+  return { pangkal, puncak, ekor, uPuncakWajah: u, tebalAsli, tebalAlami, lebarMata,
+           lebar: rentang, pxPerMm: rentang / 50, yBawah,
            polaAsli: { atas, bawah } };
 }
 
 /* ============================================================
    Hapus alis asli: isi area alis dengan kulit sekitarnya
    ============================================================ */
-function hapusAlisAsli(g, kanvas, foto, m, kuat = 1) {
+function hapusAlisAsli(g, kanvas, foto, m, kuat = 1, jalurBaru = null, dalam = 0.34) {
   const { atas, bawah } = m.polaAsli;
   const semua = atas.concat(bawah);
-  const pad = Math.max(12, m.tebalAsli * 1.9);
+  const pad = Math.max(16, (m.tebalAlami || m.tebalAsli) * 2.7);
   let x0 = Math.min(...semua.map(p => p.x)) - pad * 1.3;
   let x1 = Math.max(...semua.map(p => p.x)) + pad * 1.3;
   let y0 = Math.min(...semua.map(p => p.y)) - pad * 1.25;
@@ -240,15 +262,26 @@ function hapusAlisAsli(g, kanvas, foto, m, kuat = 1) {
 
   // 3. masker lonjong berbulu halus, hanya menutupi alis
   tg.globalCompositeOperation = 'destination-in';
-  tg.filter = `blur(${Math.max(3, m.tebalAsli * 0.42).toFixed(2)}px)`;
-  tg.fillStyle = `rgba(0,0,0,${jepit(kuat, 0, 1)})`;
+  tg.filter = `blur(${Math.max(3, (m.tebalAlami || m.tebalAsli) * 0.5).toFixed(2)}px)`;
+  const luar = jepit(kuat, 0, 1);
+  tg.fillStyle = `rgba(0,0,0,${luar})`;
   tg.beginPath();
   const sp = atas.concat(bawah.slice().reverse());
   const cx = sp.reduce((s, p) => s + p.x, 0) / sp.length;
   const cy = sp.reduce((s, p) => s + p.y, 0) / sp.length;
   const bentangX = (Math.max(...semua.map(p => p.x)) - Math.min(...semua.map(p => p.x))) / 2;
-  tg.ellipse(cx - x0, cy - y0, bentangX * 1.22, m.tebalAsli * 1.24, 0, 0, 7);
+  tg.ellipse(cx - x0, cy - y0, bentangX * 1.14, (m.tebalAlami || m.tebalAsli) * 1.55, 0, 0, 7);
   tg.fill();
+  // di dalam bentuk alis yang baru, tambalan dilemahkan supaya rambut asli
+  // client tetap terlihat menembus pigmen, persis seperti hasil sulam sungguhan
+  if (jalurBaru && luar > 0.01) {
+    const sisa = jepit(1 - jepit(dalam, 0, 1) / luar, 0, 1);
+    if (sisa > 0.01) {
+      tg.globalCompositeOperation = 'destination-out';
+      tg.fillStyle = `rgba(0,0,0,${sisa})`;
+      tg.save(); tg.translate(-x0, -y0); tg.fill(jalurBaru); tg.restore();
+    }
+  }
   tg.filter = 'none';
   tg.globalCompositeOperation = 'source-over';
 
@@ -301,78 +334,103 @@ function tepiAlis(t, m, gaya, atur = {}) {
   return { bawah, atas, tebalDasar, naik };
 }
 
+/** Garis luar alis sebagai Path2D, dipakai untuk mengisi warna dan
+    untuk menentukan bagian mana alis asli yang boleh dibiarkan. */
+function jalurAlis(t, m, gaya, atur = {}) {
+  const { bawah: cB, atas: cA } = tepiAlis(t, m, gaya, atur);
+  const N = 80, jalur = new Path2D();
+  const B = [], A = [];
+  for (let i = 0; i <= N; i++) { B.push(kurva(cB, i / N)); A.push(kurva(cA, i / N)); }
+  jalur.moveTo(B[0].x, B[0].y);
+  for (const q of B) jalur.lineTo(q.x, q.y);
+  for (let i = A.length - 1; i >= 0; i--) jalur.lineTo(A[i].x, A[i].y);
+  jalur.closePath();
+  return { jalur, B, A, cB, cA };
+}
+
 function gambarAlis(g, t, m, gaya, atur = {}) {
   const { bawah: cB, atas: cA, tebalDasar } = tepiAlis(t, m, gaya, atur);
-  const warna = atur.warna || '#3a291f';
-  const opasitas = atur.opasitas ?? 0.9;
-
+  const { jalur, B, A } = jalurAlis(t, m, gaya, atur);
+  const warna = atur.warna || '#8a6d5e';
+  const opasitas = atur.opasitas ?? 0.78;
   const titikB = u => kurva(cB, u), titikA = u => kurva(cA, u);
-  const tebalDi = u => jarak(titikB(u), titikA(u));
 
-  const N = 80, bawah = [], atas = [];
-  for (let i = 0; i <= N; i++) { bawah.push(titikB(i / N)); atas.push(titikA(i / N)); }
+  /* ---- 1. lapisan serbuk: lembut, tepi atas memudar, pangkal jauh lebih muda.
+       Digambar di kanvas terpisah supaya bisa diberi masker gradasi. ---- */
+  const semua = B.concat(A);
+  const pad = tebalDasar * 1.1 + 6;
+  const x0 = Math.floor(Math.min(...semua.map(q => q.x)) - pad);
+  const y0 = Math.floor(Math.min(...semua.map(q => q.y)) - pad);
+  const w = Math.ceil(Math.max(...semua.map(q => q.x)) + pad) - x0;
+  const h = Math.ceil(Math.max(...semua.map(q => q.y)) + pad) - y0;
+  if (w > 1 && h > 1 && w < 4000 && h < 4000) {
+    const off = document.createElement('canvas');
+    off.width = w; off.height = h;
+    const og = off.getContext('2d');
+    og.translate(-x0, -y0);
+    og.fillStyle = warna;
+    og.fill(jalur);
 
-  const jalur = new Path2D();
-  jalur.moveTo(bawah[0].x, bawah[0].y);
-  for (const p of bawah) jalur.lineTo(p.x, p.y);
-  for (let i = atas.length - 1; i >= 0; i--) jalur.lineTo(atas[i].x, atas[i].y);
-  jalur.closePath();
+    // masker 1: tegak lurus alis, pekat di garis bawah lalu memudar ke atas
+    const tengah = Math.round(B.length / 2);
+    const pB = B[tengah], pA = A[tengah];
+    og.globalCompositeOperation = 'destination-in';
+    const gTegak = og.createLinearGradient(
+      pB.x, pB.y, pA.x + (pA.x - pB.x) * 0.22, pA.y + (pA.y - pB.y) * 0.22);
+    gTegak.addColorStop(0, 'rgba(0,0,0,1)');
+    gTegak.addColorStop(0.62, 'rgba(0,0,0,0.96)');
+    gTegak.addColorStop(0.88, 'rgba(0,0,0,0.52)');
+    gTegak.addColorStop(1, 'rgba(0,0,0,0)');
+    og.fillStyle = gTegak;
+    og.fillRect(x0, y0, w, h);
 
-  const tulang = cB;
+    // masker 2: sepanjang alis, pangkal muda (efek ombre), ekor sedikit turun
+    const gPanjang = og.createLinearGradient(t.pangkal.x, t.pangkal.y, t.ekor.x, t.ekor.y);
+    const muda = gaya.id === 'bold' ? 0.34 : 0.24;
+    gPanjang.addColorStop(0, `rgba(0,0,0,${muda})`);
+    gPanjang.addColorStop(0.2, 'rgba(0,0,0,0.8)');
+    gPanjang.addColorStop(0.5, 'rgba(0,0,0,1)');
+    gPanjang.addColorStop(0.9, 'rgba(0,0,0,0.96)');
+    gPanjang.addColorStop(1, 'rgba(0,0,0,0.68)');
+    og.fillStyle = gPanjang;
+    og.fillRect(x0, y0, w, h);
+    og.globalCompositeOperation = 'source-over';
+
+    g.save();
+    g.globalAlpha = opasitas;
+    g.filter = `blur(${Math.max(0.7, tebalDasar * 0.10).toFixed(2)}px)`;
+    g.drawImage(off, x0, y0);
+    g.restore();
+  }
+
+  /* ---- 2. helai rambut: inilah yang bikin terbaca sebagai alis, bukan blok cat.
+       Tegak di pangkal, makin rebah ke arah ekor, sebagian menyembul di tepi atas. ---- */
+  const rnd = acakTetap(4242);
+  const warnaHelai = gelapkan(warna, 0.62);
+  const helai = Math.round(240 * (atur.helai ?? 1));
   g.save();
-  // badan alis, pangkal lebih muda (efek ombre)
-  const grad = g.createLinearGradient(t.pangkal.x, t.pangkal.y, t.ekor.x, t.ekor.y);
-  const muda = gaya.id === 'bold' ? 0.34 : 0.48;
-  grad.addColorStop(0, warnaAlpha(warna, opasitas * muda));
-  grad.addColorStop(0.26, warnaAlpha(warna, opasitas * 0.88));
-  grad.addColorStop(0.72, warnaAlpha(warna, opasitas));
-  grad.addColorStop(1, warnaAlpha(warna, opasitas * 0.78));
-  g.fillStyle = grad;
-  g.filter = `blur(${Math.max(0.6, tebalDasar * 0.085).toFixed(2)}px)`;
-  g.fill(jalur);
-  g.filter = 'none';
-
-  // helai rambut DI DALAM bentuk, supaya tidak terlihat seperti lempengan
-  g.save();
-  g.clip(jalur);
-  const rnd = acakTetap(1337);
-  const helai = Math.round(150 * (atur.helai ?? 1));
   g.lineCap = 'round';
   for (let i = 0; i < helai; i++) {
-    const u = jepit(Math.pow(rnd(), 0.8), 0, 0.985);
-    const pB = titikB(u), pA = titikA(u);
-    const s = singgung(tulang, u);
-    const h = jarak(pB, pA) || 1;
-    const nn = { x: (pA.x - pB.x) / h, y: (pA.y - pB.y) / h };   // bawah -> atas
-    const mulai = rnd() * h * 0.72;
-    const pjg = h * (0.42 + rnd() * 0.7);
-    const condong = 0.32 + u * 1.05;        // tegak di pangkal, rebah ke ekor
-    const a = { x: pB.x + nn.x * mulai, y: pB.y + nn.y * mulai };
-    const b = { x: a.x + (nn.x * (1 - condong * 0.62) + s.x * condong) * pjg,
-                y: a.y + (nn.y * (1 - condong * 0.62) + s.y * condong) * pjg };
-    g.strokeStyle = warnaAlpha(warna, opasitas * (0.34 + rnd() * 0.46) * (u < 0.2 ? 0.5 : 1));
-    g.lineWidth = Math.max(0.5, h * 0.072);
+    const u = jepit(Math.pow(rnd(), 0.74), 0, 0.99);
+    const pB2 = titikB(u), pA2 = titikA(u);
+    const sg = singgung(cB, u);
+    const hh = jarak(pB2, pA2) || 1;
+    const nn = { x: (pA2.x - pB2.x) / hh, y: (pA2.y - pB2.y) / hh };
+    const mulai = rnd() * hh * 0.26;
+    // sebagian kecil helai boleh lewat tepi atas, seperti alis asli
+    const lewat = rnd() < 0.14 ? 1.18 : 0.92;
+    const pjg = hh * (0.5 + rnd() * 0.6) * lewat;
+    const condong = 0.26 + u * 1.18;
+    const a = { x: pB2.x + nn.x * mulai, y: pB2.y + nn.y * mulai };
+    const bb = { x: a.x + (nn.x * (1 - condong * 0.6) + sg.x * condong) * pjg,
+                 y: a.y + (nn.y * (1 - condong * 0.6) + sg.y * condong) * pjg };
+    // pangkal alis paling muda, badan paling pekat
+    const kuat = u < 0.2 ? 0.3 + u * 2.6 : (u > 0.9 ? 1 - (u - 0.9) * 3 : 1);
+    g.strokeStyle = warnaAlpha(warnaHelai, opasitas * (0.42 + rnd() * 0.48) * Math.max(kuat, 0.12));
+    g.lineWidth = Math.max(0.45, hh * 0.062) * (0.75 + rnd() * 0.5);
     g.beginPath(); g.moveTo(a.x, a.y);
-    g.quadraticCurveTo((a.x + b.x) / 2, (a.y + b.y) / 2, b.x, b.y); g.stroke();
-  }
-  g.restore();
-
-  // beberapa helai halus menyembul di tepi atas, hanya di badan alis
-  const rnd2 = acakTetap(99);
-  g.lineCap = 'round';
-  for (let i = 0; i < Math.round(16 * (atur.helai ?? 1)); i++) {
-    const u = 0.22 + rnd2() * 0.56;
-    const pB = titikB(u), pA = titikA(u), s = singgung(tulang, u);
-    const h = jarak(pB, pA) || 1;
-    const nn = { x: (pA.x - pB.x) / h, y: (pA.y - pB.y) / h };
-    const a = { x: pB.x + nn.x * h * 0.8, y: pB.y + nn.y * h * 0.8 };
-    const pjg = h * (0.26 + rnd2() * 0.3);
-    const condong = 0.55 + u * 0.6;
-    const b = { x: a.x + (nn.x * (1 - condong * 0.6) + s.x * condong) * pjg,
-                y: a.y + (nn.y * (1 - condong * 0.6) + s.y * condong) * pjg };
-    g.strokeStyle = warnaAlpha(warna, opasitas * (0.18 + rnd2() * 0.2));
-    g.lineWidth = Math.max(0.5, h * 0.055);
-    g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+    g.quadraticCurveTo((a.x + bb.x) / 2 + sg.x * pjg * 0.08, (a.y + bb.y) / 2, bb.x, bb.y);
+    g.stroke();
   }
   g.restore();
 }
@@ -475,5 +533,5 @@ function gambarBulu(g, lid, pusatMata, uk, gaya, atur = {}, naik = { x: 0, y: -1
 if (typeof window !== 'undefined') {
   window.MESIN = { IDX, GAYA_ALIS, GAYA_BULU, WARNA_ALIS, WARNA_BULU, mappingAlis,
     hapusAlisAsli, bentukAlis, gambarAlis, garisKelopak, ukuranMata, atasWajah,
-    gambarBulu, tepiAlis, kurva, singgung, jarak, campur, warnaAlpha, jepit };
+    gambarBulu, tepiAlis, jalurAlis, kurva, singgung, jarak, campur, warnaAlpha, jepit };
 }

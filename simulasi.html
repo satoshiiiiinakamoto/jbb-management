@@ -198,10 +198,10 @@ input[type=range]::-moz-range-thumb{width:19px;height:19px;border-radius:50%;bac
           <input type="range" id="sPuncak" min="0" max="200" value="100"></div>
         <div class="geser"><label>Panjang ekor <i id="nEkor">100%</i></label>
           <input type="range" id="sEkor" min="60" max="135" value="100"></div>
-        <div class="geser"><label>Kepekatan <i id="nPekat">90%</i></label>
-          <input type="range" id="sPekat" min="35" max="100" value="90"></div>
-        <div class="geser"><label>Hapus alis asli <i id="nHapus">100%</i></label>
-          <input type="range" id="sHapus" min="0" max="100" value="100"></div>
+        <div class="geser"><label>Kepekatan <i id="nPekat">78%</i></label>
+          <input type="range" id="sPekat" min="30" max="100" value="78"></div>
+        <div class="geser"><label>Rapikan alis asli <i id="nHapus">90%</i></label>
+          <input type="range" id="sHapus" min="0" max="100" value="90"></div>
       </div>
 
       <div id="isiBulu" hidden>
@@ -267,7 +267,7 @@ const S = {
   mode: 'alis', pakaiAlis: true, pakaiBulu: true,
   gayaAlis: M.GAYA_ALIS[1], gayaBulu: M.GAYA_BULU[0],
   wAlis: M.WARNA_ALIS[0].hex, wBulu: M.WARNA_BULU[0].hex,
-  ketebalan: 1, tinggiPuncak: 1, panjangEkor: 1, pekat: .9, hapus: 1,
+  ketebalan: 1, tinggiPuncak: 1, panjangEkor: 1, pekat: .78, hapus: .9,
   panjang: 1, curl: 1, padat: 1, pekatB: .92,
   titikTampak: true, banding: false, skala: 1, deteksi: null,
 };
@@ -393,8 +393,12 @@ function gambarKe(g, lebarKerja) {
     if (S.pakaiAlis) {
       const bidang = { width: S.foto.width, height: S.foto.height };
       if (S.hapus > 0.01) {
-        M.hapusAlisAsli(g, bidang, S.foto, S.mKa, S.hapus);
-        M.hapusAlisAsli(g, bidang, S.foto, S.mKi, S.hapus);
+        // bentuk alis baru ikut dikirim: di dalamnya alis asli hanya disamarkan,
+        // di luarnya dihapus penuh, meniru alis yang dirapikan sebelum disulam
+        const jKa = M.jalurAlis(S.tAlisKa, S.mKa, S.gayaAlis, atAlis()).jalur;
+        const jKi = M.jalurAlis(S.tAlisKi, S.mKi, S.gayaAlis, atAlis()).jalur;
+        M.hapusAlisAsli(g, bidang, S.foto, S.mKa, S.hapus, jKa, S.hapus * 0.36);
+        M.hapusAlisAsli(g, bidang, S.foto, S.mKi, S.hapus, jKi, S.hapus * 0.36);
       }
       M.gambarAlis(g, S.tAlisKa, S.mKa, S.gayaAlis, atAlis());
       M.gambarAlis(g, S.tAlisKi, S.mKi, S.gayaAlis, atAlis());
@@ -539,13 +543,13 @@ for (const ev of ['pointerup', 'pointerleave', 'pointercancel'])
   tb.addEventListener(ev, () => banding(false));
 
 $('#tblReset').onclick = () => {
-  Object.assign(S, { ketebalan: 1, tinggiPuncak: 1, panjangEkor: 1, pekat: .9, hapus: 1,
+  Object.assign(S, { ketebalan: 1, tinggiPuncak: 1, panjangEkor: 1, pekat: .78, hapus: .9,
                      panjang: 1, curl: 1, padat: 1, pekatB: .92 });
-  for (const [id, v] of [['#sKetebalan', 100], ['#sPuncak', 100], ['#sEkor', 100], ['#sPekat', 90],
-                         ['#sHapus', 100], ['#sPanjang', 100], ['#sCurl', 100], ['#sPadat', 100],
+  for (const [id, v] of [['#sKetebalan', 100], ['#sPuncak', 100], ['#sEkor', 100], ['#sPekat', 78],
+                         ['#sHapus', 90], ['#sPanjang', 100], ['#sCurl', 100], ['#sPadat', 100],
                          ['#sPekatB', 92]]) $(id).value = v;
   for (const [id, v] of [['#nKetebalan', '100%'], ['#nPuncak', '100%'], ['#nEkor', '100%'],
-                         ['#nPekat', '90%'], ['#nHapus', '100%'], ['#nPanjang', '100%'],
+                         ['#nPekat', '78%'], ['#nHapus', '90%'], ['#nPanjang', '100%'],
                          ['#nCurl', '100%'], ['#nPadat', '100%'], ['#nPekatB', '92%']])
     $(id).textContent = v;
   resetTitik(); lukis(); kabar('Pengaturan dikembalikan ke awal.');
