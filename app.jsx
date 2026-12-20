@@ -145,6 +145,7 @@ function App() {
     { id: 'employees', label: 'Karyawan' },
     { id: 'branches', label: 'Cabang' },
     { id: 'audit', label: 'Audit Log' },
+    { id: 'simulasi', label: 'Simulasi', href: './simulasi.html' },
   ];
   const branchAdminTabs = [
     { id: 'dashboard', label: 'Dashboard' },
@@ -157,6 +158,7 @@ function App() {
     { id: 'laporanAbsensi', label: 'Lap. Absensi' },
     { id: 'payroll', label: 'Gaji' },
     { id: 'employees', label: 'Karyawan' },
+    { id: 'simulasi', label: 'Simulasi', href: './simulasi.html' },
   ];
   const employeeTabs = [
     { id: 'dashboard', label: 'Dashboard' },
@@ -166,6 +168,7 @@ function App() {
     { id: 'homeService', label: 'Home Service' },
     { id: 'absensi', label: 'Absensi' },
     { id: 'myTransactions', label: 'Transaksi Saya' },
+    { id: 'simulasi', label: 'Simulasi', href: './simulasi.html' },
   ];
 
   let tabs;

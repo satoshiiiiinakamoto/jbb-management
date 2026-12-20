@@ -10,7 +10,7 @@
    Kalau ada perubahan kode: yang diedit tetap file .jsx, lalu bundel
    ini dibuat ulang. Upload keduanya, jangan salah satu saja.
 
-   Dibuat: 2026-09-26
+   Dibuat: 2026-12-20
    ===================================================================== */
 
 /* ============ lib.jsx ============ */
@@ -4717,11 +4717,23 @@ function departureToleranceLabel() {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-// Ambil lokasi perangkat. TIDAK PERNAH menggagalkan absensi:
-// kalau izin ditolak, sinyal lemah, atau kelamaan, hasilnya null.
-function getDeviceLocation(timeoutMs = 8000) {
+// Sekali pembacaan posisi. Hasilnya selalu objek, tidak pernah melempar error.
+//   { ok: true, lat, lng, accuracy }
+//   { ok: false, reason: 'ditolak' | 'tidak-tersedia' | 'kelamaan' | 'tidak-didukung' }
+//
+// Sebab kegagalan sengaja dibawa keluar. Versi lama mengembalikan null untuk
+// semua kasus, sehingga karyawan yang izinnya sudah benar tapi sinyal GPS-nya
+// lemah tetap disuruh mengutak-atik pengaturan izin yang sebenarnya sudah betul.
+function readPositionOnce({
+  highAccuracy,
+  timeoutMs,
+  maxAgeMs
+}) {
   return new Promise(resolve => {
-    if (!navigator.geolocation) return resolve(null);
+    if (!navigator.geolocation) return resolve({
+      ok: false,
+      reason: 'tidak-didukung'
+    });
     let settled = false;
     const finish = val => {
       if (!settled) {
@@ -4729,23 +4741,94 @@ function getDeviceLocation(timeoutMs = 8000) {
         resolve(val);
       }
     };
-    const timer = setTimeout(() => finish(null), timeoutMs + 500);
+    // Jaring pengaman. Di iOS Safari getCurrentPosition kadang tidak pernah
+    // memanggil callback mana pun, jadi timer sendiri tetap diperlukan.
+    const timer = setTimeout(() => finish({
+      ok: false,
+      reason: 'kelamaan'
+    }), timeoutMs + 1500);
     navigator.geolocation.getCurrentPosition(pos => {
       clearTimeout(timer);
       finish({
+        ok: true,
         lat: pos.coords.latitude,
         lng: pos.coords.longitude,
         accuracy: pos.coords.accuracy != null ? Math.round(pos.coords.accuracy) : null
       });
-    }, () => {
+    }, err => {
       clearTimeout(timer);
-      finish(null);
+      const code = err && err.code;
+      const reason = code === 1 ? 'ditolak' : code === 3 ? 'kelamaan' : 'tidak-tersedia';
+      finish({
+        ok: false,
+        reason
+      });
     }, {
-      enableHighAccuracy: true,
+      enableHighAccuracy: highAccuracy,
       timeout: timeoutMs,
-      maximumAge: 30000
+      maximumAge: maxAgeMs
     });
   });
+}
+
+// Baca posisi dengan dua tahap.
+//   Tahap 1 presisi (GPS). Di dalam ruko kunci GPS pertama bisa 15 sampai 30
+//   detik, jadi diberi 20 detik. Versi lama cuma 8 detik, dan itu penyebab
+//   utama absen gagal padahal izinnya sudah benar.
+//   Tahap 2 kasar (jaringan dan wifi). Jauh lebih cepat di dalam ruangan,
+//   akurasinya lebih longgar. Hanya dipakai kalau tahap 1 gagal.
+// Kalau izinnya yang ditolak, tahap 2 tidak dijalankan karena pasti gagal juga.
+async function getDeviceLocationDetailed() {
+  const presisi = await readPositionOnce({
+    highAccuracy: true,
+    timeoutMs: 20000,
+    maxAgeMs: 0
+  });
+  if (presisi.ok) return {
+    ...presisi,
+    mode: 'presisi'
+  };
+  if (presisi.reason === 'ditolak' || presisi.reason === 'tidak-didukung') return presisi;
+  const kasar = await readPositionOnce({
+    highAccuracy: false,
+    timeoutMs: 10000,
+    maxAgeMs: 120000
+  });
+  if (kasar.ok) return {
+    ...kasar,
+    mode: 'kasar'
+  };
+  // Sebab dari tahap 1 yang dilaporkan, karena itu yang paling menggambarkan
+  // keadaan sebenarnya (GPS tidak dapat sinyal).
+  return presisi;
+}
+
+// Kalimat untuk karyawan, disesuaikan dengan sebab kegagalannya.
+function pesanGagalLokasi(hasil) {
+  if (hasil.reason === 'ditolak') {
+    return 'Absen ditolak: izin lokasi untuk SITUS INI diblokir di browser. ' + 'Di Safari, tap ikon di sebelah kiri kolom alamat, pilih Pengaturan Situs Web, ' + 'lalu ubah Lokasi menjadi Izinkan. Setelah itu muat ulang halaman ini.';
+  }
+  if (hasil.reason === 'tidak-didukung') {
+    return 'Absen ditolak: browser ini tidak mendukung pembacaan lokasi. ' + 'Coba buka lewat Safari atau Chrome versi terbaru.';
+  }
+  if (hasil.reason === 'tidak-tersedia') {
+    return 'Absen ditolak: HP tidak bisa membaca posisi saat ini. ' + 'Pastikan Layanan Lokasi menyala di pengaturan HP, matikan Mode Daya Rendah, ' + 'lalu coba lagi.';
+  }
+  return 'Absen ditolak: sinyal GPS belum dapat posisi setelah 30 detik. ' + 'Ini biasanya karena berada di dalam ruangan tertutup. ' + 'Coba berdiri dekat jendela atau di depan pintu salon, tunggu sebentar, lalu tap lagi. ' + 'Kalau tetap gagal, minta admin mencatatkan absen kamu secara manual.';
+}
+
+// Ambil lokasi perangkat. TIDAK PERNAH menggagalkan absensi:
+// kalau izin ditolak, sinyal lemah, atau kelamaan, hasilnya null.
+// Dipakai di tempat yang cuma butuh koordinat seperti absen pulang dan
+// pelacakan home service.
+async function getDeviceLocation() {
+  const hasil = await getDeviceLocationDetailed();
+  if (!hasil.ok) return null;
+  return {
+    lat: hasil.lat,
+    lng: hasil.lng,
+    accuracy: hasil.accuracy
+  };
 }
 
 // Jarak antara dua titik koordinat dalam meter (rumus haversine)
@@ -4838,10 +4921,13 @@ async function distanceFromBranch(branchId, loc) {
 // atau posisinya jauh dari cabang. Dipakai sebelum foto diupload supaya
 // tidak ada foto nyangkut kalau absennya ditolak.
 async function requireLocationAtBranch(branchId) {
-  const loc = await getDeviceLocation();
-  if (!loc) {
-    throw new Error('Lokasi tidak terbaca. Aktifkan izin lokasi untuk aplikasi ini di pengaturan HP, ' + 'pastikan GPS menyala, lalu coba lagi. Absen wajib dilakukan di salon.');
-  }
+  const hasil = await getDeviceLocationDetailed();
+  if (!hasil.ok) throw new Error(pesanGagalLokasi(hasil));
+  const loc = {
+    lat: hasil.lat,
+    lng: hasil.lng,
+    accuracy: hasil.accuracy
+  };
   const geo = await getBranchGeo(branchId);
   // Cabang belum punya titik lokasi: lokasi tetap dicatat, tapi tidak bisa diperiksa
   if (!geo) return {
@@ -4855,7 +4941,12 @@ async function requireLocationAtBranch(branchId) {
   const radius = Number(geo.geofence_radius_m) || 150;
   if (distance != null && distance > radius) {
     const jarak = distance >= 1000 ? `${(distance / 1000).toFixed(1)} km` : `${Math.round(distance)} meter`;
-    throw new Error(`Absen masuk ditolak. Kamu terdeteksi ${jarak} dari ${geo.name || 'salon'}, ` + `sedangkan batasnya ${radius} meter. Absen masuk hanya bisa dilakukan di area salon. ` + `Kalau kamu memang sudah di salon, tunggu sinyal GPS membaik lalu coba lagi.`);
+    // Akurasi ikut disebut. Kalau angkanya besar (misal 500 meter), berarti
+    // posisinya memang kasar dan jaraknya belum tentu benar. Ini yang membedakan
+    // "memang jauh" dengan "GPS meleset".
+    const akurasi = loc.accuracy != null ? ` Akurasi GPS saat ini sekitar ${loc.accuracy} meter.` : '';
+    const saran = hasil.mode === 'kasar' ? ' Posisi dibaca dari jaringan, bukan GPS, jadi bisa meleset jauh. Coba dekat jendela lalu tap lagi.' : ' Kalau kamu memang sudah di salon, tunggu sinyal GPS membaik lalu coba lagi.';
+    throw new Error(`Absen masuk ditolak. Kamu terdeteksi ${jarak} dari ${geo.name || 'salon'}, ` + `sedangkan batasnya ${radius} meter.${akurasi}${saran}`);
   }
   return {
     loc,
@@ -5605,6 +5696,8 @@ Object.assign(window, {
   cleanupOldAttendancePhotos,
   countOldAttendancePhotos,
   getDeviceLocation,
+  getDeviceLocationDetailed,
+  pesanGagalLokasi,
   mapsLinkFor,
   distanceMeters,
   getBranchGeo,
@@ -5766,11 +5859,26 @@ function TopNav({
     color: "#ffffff"
   })), /*#__PURE__*/React.createElement("div", {
     className: 'topnav-tabs' + (mobileMenuOpen ? ' mobile-open' : '')
-  }, tabs.map(t => /*#__PURE__*/React.createElement("button", {
+  }, tabs.map(t => (
+  /* tab ber-href menunjuk halaman terpisah di luar aplikasi utama
+     (misalnya simulasi.html), dibuka di tab baru supaya aplikasi
+     ini tidak ikut dimuat ulang */
+  t.href ? /*#__PURE__*/React.createElement("a", {
+    key: t.id,
+    className: "topnav-tab",
+    href: t.href,
+    target: "_blank",
+    rel: "noopener",
+    style: {
+      textDecoration: 'none',
+      display: 'inline-flex',
+      alignItems: 'center'
+    }
+  }, t.label) : /*#__PURE__*/React.createElement("button", {
     key: t.id,
     className: 'topnav-tab' + (page === t.id ? ' active' : ''),
     onClick: () => handleTabClick(t.id)
-  }, t.label))), /*#__PURE__*/React.createElement("div", {
+  }, t.label)))), /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'flex',
       alignItems: 'center',
@@ -5807,7 +5915,7 @@ function TopNav({
       color: 'var(--plum)',
       fontWeight: 500
     }
-  }, "📍 ", currentBranch.name) : null, /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDCCD ", currentBranch.name) : null, /*#__PURE__*/React.createElement("div", {
     className: "topnav-user"
   }, /*#__PURE__*/React.createElement("span", {
     className: "topnav-user-name"
@@ -6069,7 +6177,7 @@ function LoginPage({
     type: "password",
     value: password,
     onChange: e => setPassword(e.target.value),
-    placeholder: "••••••••",
+    placeholder: "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022",
     required: true,
     autoComplete: "current-password"
   })), /*#__PURE__*/React.createElement("button", {
@@ -6462,12 +6570,12 @@ function AdminDashboard({
       color: 'var(--muted)',
       fontSize: 12
     }
-  }, " · ganti cabang dari dropdown pojok kanan atas")), /*#__PURE__*/React.createElement("div", {
+  }, " \xB7 ganti cabang dari dropdown pojok kanan atas")), /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 12,
       color: 'var(--muted)'
     }
-  }, "📅 ", fmtDate(range.from), " — ", fmtDate(range.to))), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDCC5 ", fmtDate(range.from), " \u2014 ", fmtDate(range.to))), /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'flex',
       flexWrap: 'wrap',
@@ -7055,7 +7163,7 @@ function NewTransactionPage({
       borderRadius: 8,
       fontSize: 13
     }
-  }, /*#__PURE__*/React.createElement("strong", null, "⚠️ Pilih cabang dulu"), " dari dropdown di pojok kanan atas.")), effectiveBranchId && /*#__PURE__*/React.createElement("form", {
+  }, /*#__PURE__*/React.createElement("strong", null, "\u26A0\uFE0F Pilih cabang dulu"), " dari dropdown di pojok kanan atas.")), effectiveBranchId && /*#__PURE__*/React.createElement("form", {
     onSubmit: handleSubmit
   }, /*#__PURE__*/React.createElement(Card, {
     title: "Info Transaksi",
@@ -7175,7 +7283,7 @@ function NewTransactionPage({
       required: true
     }, /*#__PURE__*/React.createElement("option", {
       value: ""
-    }, "— pilih karyawan —"), employees.map(emp => /*#__PURE__*/React.createElement("option", {
+    }, "\u2014 pilih karyawan \u2014"), employees.map(emp => /*#__PURE__*/React.createElement("option", {
       key: emp.id,
       value: emp.id
     }, emp.full_name, " ", emp.job_title ? `· ${emp.job_title}` : '')))), /*#__PURE__*/React.createElement(Field, {
@@ -7202,7 +7310,7 @@ function NewTransactionPage({
       required: true
     }, /*#__PURE__*/React.createElement("option", {
       value: ""
-    }, "— pilih treatment —"), SERVICES.map(s => /*#__PURE__*/React.createElement("option", {
+    }, "\u2014 pilih treatment \u2014"), SERVICES.map(s => /*#__PURE__*/React.createElement("option", {
       key: s.name,
       value: s.name
     }, s.name))))), /*#__PURE__*/React.createElement("div", {
@@ -7307,7 +7415,7 @@ function NewTransactionPage({
     }, /*#__PURE__*/React.createElement("input", {
       type: "text",
       className: "form-input",
-      value: "—",
+      value: "\u2014",
       disabled: true
     }))), Number(item.price) > 0 && /*#__PURE__*/React.createElement("div", {
       style: {
@@ -7330,7 +7438,7 @@ function NewTransactionPage({
         fontWeight: 500,
         color: 'var(--plum)'
       }
-    }, "🏷️ Diskon:"), /*#__PURE__*/React.createElement("div", {
+    }, "\uD83C\uDFF7\uFE0F Diskon:"), /*#__PURE__*/React.createElement("div", {
       style: {
         display: 'flex',
         gap: 4
@@ -7387,7 +7495,7 @@ function NewTransactionPage({
         color: 'var(--hijau)',
         marginTop: -4
       }
-    }, "Hemat ", fmtRp(getItemDiscount(item)), " · Komisi & omset dihitung dari harga setelah diskon"))), item.service_name && /*#__PURE__*/React.createElement("div", {
+    }, "Hemat ", fmtRp(getItemDiscount(item)), " \xB7 Komisi & omset dihitung dari harga setelah diskon"))), item.service_name && /*#__PURE__*/React.createElement("div", {
       style: {
         marginTop: 10,
         padding: '10px 12px',
@@ -7451,7 +7559,7 @@ function NewTransactionPage({
         display: 'flex',
         justifyContent: 'space-between'
       }
-    }, /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("strong", null, "Kategori:"), " ", svc.category, " ·", /*#__PURE__*/React.createElement("strong", null, " Tipe komisi:"), ' ', svc.commission_type === 'percent' ? isHomeService ? 'Manual (HS mode)' : `${svc.baseRate}% (base)` : 'Manual Rp', isOT && !isHomeService && ' · ⚠️ Lembur', isHomeService && ' · 🏠 HS'), /*#__PURE__*/React.createElement("span", {
+    }, /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("strong", null, "Kategori:"), " ", svc.category, " \xB7", /*#__PURE__*/React.createElement("strong", null, " Tipe komisi:"), ' ', svc.commission_type === 'percent' ? isHomeService ? 'Manual (HS mode)' : `${svc.baseRate}% (base)` : 'Manual Rp', isOT && !isHomeService && ' · ⚠️ Lembur', isHomeService && ' · 🏠 HS'), /*#__PURE__*/React.createElement("span", {
       style: {
         fontWeight: 500,
         color: 'var(--plum)'
@@ -7476,7 +7584,7 @@ function NewTransactionPage({
       style: {
         fontSize: 10
       }
-    }, "👥 Kerjasama: ", (item.share_with?.length || 0) + 1, " karyawan"), /*#__PURE__*/React.createElement("div", {
+    }, "\uD83D\uDC65 Kerjasama: ", (item.share_with?.length || 0) + 1, " karyawan"), /*#__PURE__*/React.createElement("div", {
       style: {
         display: 'flex',
         gap: 6
@@ -7516,7 +7624,7 @@ function NewTransactionPage({
         marginBottom: 10,
         lineHeight: 1.5
       }
-    }, "💡 ", /*#__PURE__*/React.createElement("strong", null, "Treatment dikerjakan bersama."), " Harga & komisi akan dibagi sesuai persentase. Total harus = 100%."), /*#__PURE__*/React.createElement("div", {
+    }, "\uD83D\uDCA1 ", /*#__PURE__*/React.createElement("strong", null, "Treatment dikerjakan bersama."), " Harga & komisi akan dibagi sesuai persentase. Total harus = 100%."), /*#__PURE__*/React.createElement("div", {
       style: {
         display: 'flex',
         alignItems: 'center',
@@ -7533,7 +7641,7 @@ function NewTransactionPage({
         fontWeight: 500,
         color: 'var(--plum)'
       }
-    }, "👤 ", employees.find(e => e.id === item.employee_id)?.full_name || '(belum pilih)', /*#__PURE__*/React.createElement("div", {
+    }, "\uD83D\uDC64 ", employees.find(e => e.id === item.employee_id)?.full_name || '(belum pilih)', /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 10,
         color: 'var(--muted)'
@@ -7588,7 +7696,7 @@ function NewTransactionPage({
       }
     }, /*#__PURE__*/React.createElement("option", {
       value: ""
-    }, "— pilih karyawan partner —"), employees.filter(emp => emp.id !== item.employee_id && !(item.share_with || []).some((id, i) => i !== sidx && id === emp.id)).map(emp => /*#__PURE__*/React.createElement("option", {
+    }, "\u2014 pilih karyawan partner \u2014"), employees.filter(emp => emp.id !== item.employee_id && !(item.share_with || []).some((id, i) => i !== sidx && id === emp.id)).map(emp => /*#__PURE__*/React.createElement("option", {
       key: emp.id,
       value: emp.id
     }, emp.full_name, " ", emp.job_title ? `· ${emp.job_title}` : ''))), /*#__PURE__*/React.createElement("input", {
@@ -7634,7 +7742,7 @@ function NewTransactionPage({
         fontSize: 11,
         color: 'var(--red)'
       }
-    }, "✕"))), (() => {
+    }, "\u2715"))), (() => {
       const total = (item.share_percents || []).reduce((s, p) => s + (Number(p) || 0), 0);
       const isValid = Math.abs(total - 100) < 0.01;
       return /*#__PURE__*/React.createElement("div", {
@@ -7685,7 +7793,7 @@ function NewTransactionPage({
         style: {
           color: 'var(--plum)'
         }
-      }, fmtRp(splitPrice), " → komisi ", fmtRp(splitCom)));
+      }, fmtRp(splitPrice), " \u2192 komisi ", fmtRp(splitCom)));
     })))));
   }))), /*#__PURE__*/React.createElement(Card, {
     title: "Pembayaran",
@@ -7721,7 +7829,7 @@ function NewTransactionPage({
       fontSize: 14,
       fontWeight: 500
     }
-  }, "💰 Klien sudah bayar DP"), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDCB0 Klien sudah bayar DP"), /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 11,
       color: 'var(--muted)'
@@ -7896,12 +8004,12 @@ function NewTransactionPage({
       style: {
         color: 'var(--amber)'
       }
-    }, "− DP ", dpMethod ? `(${getPaymentMethodLabel(dpMethod)})` : ''), /*#__PURE__*/React.createElement("span", {
+    }, "\u2212 DP ", dpMethod ? `(${getPaymentMethodLabel(dpMethod)})` : ''), /*#__PURE__*/React.createElement("span", {
       style: {
         fontWeight: 500,
         color: 'var(--amber)'
       }
-    }, "−", fmtRp(dp))), /*#__PURE__*/React.createElement("div", {
+    }, "\u2212", fmtRp(dp))), /*#__PURE__*/React.createElement("div", {
       style: {
         display: 'flex',
         justifyContent: 'space-between',
@@ -7925,7 +8033,7 @@ function NewTransactionPage({
         fontSize: 11,
         color: 'var(--red)'
       }
-    }, "⚠️ DP melebihi total transaksi")), /*#__PURE__*/React.createElement("div", {
+    }, "\u26A0\uFE0F DP melebihi total transaksi")), /*#__PURE__*/React.createElement("div", {
       className: "eyebrow",
       style: {
         fontSize: 9,
@@ -7968,7 +8076,7 @@ function NewTransactionPage({
     }, pm.label.replace('Transfer ', ''))))));
   })()))), /*#__PURE__*/React.createElement(Card, {
     title: "Tips dari Client",
-    sub: "Opsional — tips transfer/QRIS untuk beautician (tips cash langsung diterima beautician)"
+    sub: "Opsional \u2014 tips transfer/QRIS untuk beautician (tips cash langsung diterima beautician)"
   }, /*#__PURE__*/React.createElement("label", {
     style: {
       display: 'flex',
@@ -8002,7 +8110,7 @@ function NewTransactionPage({
       fontSize: 14,
       fontWeight: 500
     }
-  }, "💝 Ada tips dari client (transfer/QRIS)"), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDC9D Ada tips dari client (transfer/QRIS)"), /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 11,
       color: 'var(--muted)'
@@ -8036,7 +8144,7 @@ function NewTransactionPage({
       fontSize: 11,
       color: 'var(--red)'
     }
-  }, "✕ Hapus")), /*#__PURE__*/React.createElement(Field, {
+  }, "\u2715 Hapus")), /*#__PURE__*/React.createElement(Field, {
     label: "Beautician Penerima *"
   }, /*#__PURE__*/React.createElement("select", {
     className: "form-select",
@@ -8051,7 +8159,7 @@ function NewTransactionPage({
     }
   }, /*#__PURE__*/React.createElement("option", {
     value: ""
-  }, "— pilih beautician —"), employees.map(emp => /*#__PURE__*/React.createElement("option", {
+  }, "\u2014 pilih beautician \u2014"), employees.map(emp => /*#__PURE__*/React.createElement("option", {
     key: emp.id,
     value: emp.id
   }, emp.full_name, emp.job_title ? ` · ${emp.job_title}` : '')))), /*#__PURE__*/React.createElement("div", {
@@ -8121,7 +8229,7 @@ function NewTransactionPage({
     }, fmtRp(totalTips))) : null;
   })())), /*#__PURE__*/React.createElement(Card, {
     title: "Home Service",
-    sub: "Opsional — komisi treatment sudah termasuk dalam biaya HS"
+    sub: "Opsional \u2014 komisi treatment sudah termasuk dalam biaya HS"
   }, /*#__PURE__*/React.createElement("label", {
     style: {
       display: 'flex',
@@ -8168,7 +8276,7 @@ function NewTransactionPage({
       marginBottom: 12,
       lineHeight: 1.5
     }
-  }, "💡 ", /*#__PURE__*/React.createElement("strong", null, "Mode Home Service aktif"), " — komisi treatment otomatis di-set ke ", /*#__PURE__*/React.createElement("strong", null, "Rp 0"), " karena sudah include di biaya HS. Admin/Owner bisa edit komisi treatment kalau perlu, dan input biaya HS manual sesuai jarak."), /*#__PURE__*/React.createElement(Field, {
+  }, "\uD83D\uDCA1 ", /*#__PURE__*/React.createElement("strong", null, "Mode Home Service aktif"), " \u2014 komisi treatment otomatis di-set ke ", /*#__PURE__*/React.createElement("strong", null, "Rp 0"), " karena sudah include di biaya HS. Admin/Owner bisa edit komisi treatment kalau perlu, dan input biaya HS manual sesuai jarak."), /*#__PURE__*/React.createElement(Field, {
     label: "Biaya Home Service (Rp)",
     hint: "100% masuk komisi karyawan"
   }, /*#__PURE__*/React.createElement("input", {
@@ -8279,7 +8387,7 @@ function NewTransactionPage({
       fontSize: 36,
       marginBottom: 8
     }
-  }, "🧾"), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83E\uDDFE"), /*#__PURE__*/React.createElement("div", {
     style: {
       fontFamily: "'Cormorant Garamond', serif",
       fontSize: 22,
@@ -8307,7 +8415,7 @@ function NewTransactionPage({
       // Setelah nota dibuka, layar di belakangnya berganti ke langkah terakhir
       if (hsReturnPending) setPostSaveStep('return');
     }
-  }, "🧾 Cetak / Download Nota"), /*#__PURE__*/React.createElement("button", {
+  }, "\uD83E\uDDFE Cetak / Download Nota"), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost",
     onClick: () => {
       if (hsReturnPending) {
@@ -8322,7 +8430,7 @@ function NewTransactionPage({
       fontSize: 36,
       marginBottom: 8
     }
-  }, "🛡️"), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDEE1\uFE0F"), /*#__PURE__*/React.createElement("div", {
     style: {
       fontFamily: "'Cormorant Garamond', serif",
       fontSize: 22,
@@ -8597,7 +8705,7 @@ function TransactionsPage({
       color: 'var(--plum)',
       lineHeight: 1.5
     }
-  }, "💡 ", /*#__PURE__*/React.createElement("strong", null, "Tips:"), " Klik ", /*#__PURE__*/React.createElement("strong", null, "Edit"), " untuk mengubah transaksi, atau ", /*#__PURE__*/React.createElement("strong", null, "Hapus"), " untuk menghapus (super_admin only). Semua perubahan tercatat di ", /*#__PURE__*/React.createElement("strong", null, "Audit Log"), "."), /*#__PURE__*/React.createElement(Card, {
+  }, "\uD83D\uDCA1 ", /*#__PURE__*/React.createElement("strong", null, "Tips:"), " Klik ", /*#__PURE__*/React.createElement("strong", null, "Edit"), " untuk mengubah transaksi, atau ", /*#__PURE__*/React.createElement("strong", null, "Hapus"), " untuk menghapus (super_admin only). Semua perubahan tercatat di ", /*#__PURE__*/React.createElement("strong", null, "Audit Log"), "."), /*#__PURE__*/React.createElement(Card, {
     title: "Filter & Pencarian",
     sub: "Pilih periode atau cari nama klien"
   }, /*#__PURE__*/React.createElement(Field, {
@@ -8648,7 +8756,7 @@ function TransactionsPage({
     value: customTo,
     onChange: e => setCustomTo(e.target.value)
   }))), /*#__PURE__*/React.createElement(Field, {
-    label: "🔍 Cari Klien",
+    label: "\uD83D\uDD0D Cari Klien",
     hint: "Cari berdasarkan nama atau nomor HP"
   }, /*#__PURE__*/React.createElement("input", {
     type: "text",
@@ -8657,7 +8765,7 @@ function TransactionsPage({
     onChange: e => setSearchQuery(e.target.value),
     placeholder: "Ketik nama klien atau no HP..."
   })), /*#__PURE__*/React.createElement(Field, {
-    label: "💳 Filter Pembayaran",
+    label: "\uD83D\uDCB3 Filter Pembayaran",
     hint: "Lihat transaksi berdasarkan metode pembayaran"
   }, /*#__PURE__*/React.createElement("div", {
     style: {
@@ -8677,7 +8785,7 @@ function TransactionsPage({
   }, pm.icon, " ", pm.label)))), /*#__PURE__*/React.createElement("div", {
     className: "form-row"
   }, /*#__PURE__*/React.createElement(Field, {
-    label: "💇 Filter Beautician",
+    label: "\uD83D\uDC87 Filter Beautician",
     hint: "Transaksi yang dikerjakan beautician tertentu"
   }, /*#__PURE__*/React.createElement("select", {
     className: "form-select",
@@ -8685,11 +8793,11 @@ function TransactionsPage({
     onChange: e => setBeauticianFilter(e.target.value)
   }, /*#__PURE__*/React.createElement("option", {
     value: "all"
-  }, "— Semua Beautician —"), beauticianOptions.map(b => /*#__PURE__*/React.createElement("option", {
+  }, "\u2014 Semua Beautician \u2014"), beauticianOptions.map(b => /*#__PURE__*/React.createElement("option", {
     key: b.id,
     value: b.id
   }, b.name)))), /*#__PURE__*/React.createElement(Field, {
-    label: "✨ Filter Treatment",
+    label: "\u2728 Filter Treatment",
     hint: "Transaksi dengan treatment tertentu"
   }, /*#__PURE__*/React.createElement("select", {
     className: "form-select",
@@ -8697,7 +8805,7 @@ function TransactionsPage({
     onChange: e => setTreatmentFilter(e.target.value)
   }, /*#__PURE__*/React.createElement("option", {
     value: "all"
-  }, "— Semua Treatment —"), treatmentOptions.map(s => /*#__PURE__*/React.createElement("option", {
+  }, "\u2014 Semua Treatment \u2014"), treatmentOptions.map(s => /*#__PURE__*/React.createElement("option", {
     key: s,
     value: s
   }, s))))), anyFilterActive && /*#__PURE__*/React.createElement("button", {
@@ -8711,7 +8819,7 @@ function TransactionsPage({
       setBeauticianFilter('all');
       setTreatmentFilter('all');
     }
-  }, "✕ Reset semua filter"), /*#__PURE__*/React.createElement("div", {
+  }, "\u2715 Reset semua filter"), /*#__PURE__*/React.createElement("div", {
     style: {
       padding: '8px 12px',
       background: 'var(--cream)',
@@ -8761,7 +8869,7 @@ function TransactionsPage({
         color: 'var(--muted)',
         marginTop: 2
       }
-    }, fmtDate(t.date), " · ", /*#__PURE__*/React.createElement("span", {
+    }, fmtDate(t.date), " \xB7 ", /*#__PURE__*/React.createElement("span", {
       style: {
         fontFamily: 'JetBrains Mono, monospace'
       }
@@ -8853,7 +8961,7 @@ function TransactionsPage({
           color: 'var(--muted)',
           fontSize: 11
         }
-      }, "oleh ", it.employee?.full_name || '—', isShared && /*#__PURE__*/React.createElement("span", null, " · ", fmtRp(it.price))));
+      }, "oleh ", it.employee?.full_name || '—', isShared && /*#__PURE__*/React.createElement("span", null, " \xB7 ", fmtRp(it.price))));
     })), /*#__PURE__*/React.createElement("div", {
       className: "row-detail"
     }, /*#__PURE__*/React.createElement("span", {
@@ -8877,7 +8985,7 @@ function TransactionsPage({
         className: "row-detail"
       }, /*#__PURE__*/React.createElement("span", {
         className: "row-detail-label"
-      }, "Tips 💝"), /*#__PURE__*/React.createElement("span", {
+      }, "Tips \uD83D\uDC9D"), /*#__PURE__*/React.createElement("span", {
         style: {
           color: 'var(--plum)',
           fontWeight: 500
@@ -8893,24 +9001,24 @@ function TransactionsPage({
         fontWeight: 500,
         fontSize: 12
       }
-    }, "⚠️ ", (t.items || []).filter(i => i.has_complaint).length, " treatment, komisi Rp 0")), /*#__PURE__*/React.createElement("div", {
+    }, "\u26A0\uFE0F ", (t.items || []).filter(i => i.has_complaint).length, " treatment, komisi Rp 0")), /*#__PURE__*/React.createElement("div", {
       className: "row-actions"
     }, /*#__PURE__*/React.createElement("button", {
       className: "btn btn-ghost btn-sm",
       onClick: () => printInvoice(t.id)
-    }, "🧾 Invoice"), canEdit && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("button", {
+    }, "\uD83E\uDDFE Invoice"), canEdit && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("button", {
       className: "btn btn-ghost btn-sm",
       onClick: () => setPhotoTargetId(t.id)
-    }, "📸 Foto"), /*#__PURE__*/React.createElement("button", {
+    }, "\uD83D\uDCF8 Foto"), /*#__PURE__*/React.createElement("button", {
       className: "btn btn-ghost btn-sm",
       onClick: () => setEditingId(t.id)
-    }, "✏️ Edit"), canDelete && /*#__PURE__*/React.createElement("button", {
+    }, "\u270F\uFE0F Edit"), canDelete && /*#__PURE__*/React.createElement("button", {
       className: "btn btn-ghost btn-sm",
       onClick: () => setDeleteTarget(t),
       style: {
         color: 'var(--red)'
       }
-    }, "🗑 Hapus"))));
+    }, "\uD83D\uDDD1 Hapus"))));
   })), /*#__PURE__*/React.createElement("div", {
     className: "table-wrap"
   }, /*#__PURE__*/React.createElement("table", {
@@ -9014,7 +9122,7 @@ function TransactionsPage({
         style: {
           color: 'var(--muted)'
         }
-      }, " • ", it.employee?.full_name || '—'), isShared && /*#__PURE__*/React.createElement("span", {
+      }, " \u2022 ", it.employee?.full_name || '—'), isShared && /*#__PURE__*/React.createElement("span", {
         className: "badge",
         style: {
           fontSize: 9,
@@ -9041,14 +9149,14 @@ function TransactionsPage({
         fontWeight: 500,
         marginTop: 2
       }
-    }, "+", fmtRp((t.tips || []).reduce((s, tp) => s + Number(tp.amount || 0), 0)), " tips 💝"), (t.items || []).some(i => i.has_complaint) && /*#__PURE__*/React.createElement("div", {
+    }, "+", fmtRp((t.tips || []).reduce((s, tp) => s + Number(tp.amount || 0), 0)), " tips \uD83D\uDC9D"), (t.items || []).some(i => i.has_complaint) && /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 11,
         color: 'var(--red)',
         fontWeight: 500,
         marginTop: 2
       }
-    }, "⚠️ komplain (", (t.items || []).filter(i => i.has_complaint).length, ")")), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement("div", {
+    }, "\u26A0\uFE0F komplain (", (t.items || []).filter(i => i.has_complaint).length, ")")), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement("div", {
       style: {
         display: 'flex',
         gap: 4,
@@ -9058,22 +9166,22 @@ function TransactionsPage({
       className: "btn btn-ghost btn-sm",
       onClick: () => printInvoice(t.id),
       title: "Cetak / download invoice"
-    }, "🧾 Invoice"), canEdit && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("button", {
+    }, "\uD83E\uDDFE Invoice"), canEdit && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("button", {
       className: "btn btn-ghost btn-sm",
       onClick: () => setPhotoTargetId(t.id),
       title: "Lihat & kelola foto treatment"
-    }, "📸 Foto"), /*#__PURE__*/React.createElement("button", {
+    }, "\uD83D\uDCF8 Foto"), /*#__PURE__*/React.createElement("button", {
       className: "btn btn-ghost btn-sm",
       onClick: () => setEditingId(t.id),
       title: "Edit transaksi"
-    }, "✏️ Edit"), canDelete && /*#__PURE__*/React.createElement("button", {
+    }, "\u270F\uFE0F Edit"), canDelete && /*#__PURE__*/React.createElement("button", {
       className: "btn btn-ghost btn-sm",
       onClick: () => setDeleteTarget(t),
       title: "Hapus transaksi (super_admin only)",
       style: {
         color: 'var(--red)'
       }
-    }, "🗑 Hapus")))));
+    }, "\uD83D\uDDD1 Hapus")))));
   })))), adaSisa && /*#__PURE__*/React.createElement("div", {
     style: {
       textAlign: 'center',
@@ -9132,7 +9240,7 @@ function TransactionsPage({
       color: 'var(--red)',
       marginBottom: 6
     }
-  }, "⚠️ Hapus Transaksi"), /*#__PURE__*/React.createElement("h2", {
+  }, "\u26A0\uFE0F Hapus Transaksi"), /*#__PURE__*/React.createElement("h2", {
     style: {
       fontFamily: 'Cormorant Garamond, serif',
       fontSize: 26,
@@ -9149,7 +9257,7 @@ function TransactionsPage({
       fontSize: 13,
       lineHeight: 1.6
     }
-  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("strong", null, "Tanggal:"), " ", fmtDate(deleteTarget.date), " · ", fmtTime(deleteTarget.start_time)), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("strong", null, "Pelanggan:"), " ", deleteTarget.client_name_snapshot || '—'), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("strong", null, "Cabang:"), " ", deleteTarget.branch?.name || '—'), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("strong", null, "Total Omset:"), " ", /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("strong", null, "Tanggal:"), " ", fmtDate(deleteTarget.date), " \xB7 ", fmtTime(deleteTarget.start_time)), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("strong", null, "Pelanggan:"), " ", deleteTarget.client_name_snapshot || '—'), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("strong", null, "Cabang:"), " ", deleteTarget.branch?.name || '—'), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("strong", null, "Total Omset:"), " ", /*#__PURE__*/React.createElement("span", {
     style: {
       color: 'var(--mauve)',
       fontWeight: 500
@@ -9178,7 +9286,7 @@ function TransactionsPage({
       marginBottom: 18,
       lineHeight: 1.5
     }
-  }, "⚠️ Aksi ini ", /*#__PURE__*/React.createElement("strong", null, "tidak bisa di-undo"), ". Tapi data lengkap akan tercatat di Audit Log dan bisa dilihat kembali jika perlu."), /*#__PURE__*/React.createElement("div", {
+  }, "\u26A0\uFE0F Aksi ini ", /*#__PURE__*/React.createElement("strong", null, "tidak bisa di-undo"), ". Tapi data lengkap akan tercatat di Audit Log dan bisa dilihat kembali jika perlu."), /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'flex',
       gap: 10,
@@ -9650,12 +9758,12 @@ function EditTransactionModal({
       color: 'var(--muted)',
       marginTop: 4
     }
-  }, "Cabang: ", trx.branch?.name || '—', " · ID: ", trx.id?.slice(0, 8), "…")), /*#__PURE__*/React.createElement("button", {
+  }, "Cabang: ", trx.branch?.name || '—', " \xB7 ID: ", trx.id?.slice(0, 8), "\u2026")), /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: onClose,
     className: "btn btn-ghost btn-sm",
     disabled: submitting
-  }, "✕")), /*#__PURE__*/React.createElement("div", {
+  }, "\u2715")), /*#__PURE__*/React.createElement("div", {
     style: {
       padding: '10px 12px',
       background: 'var(--mauve-tint)',
@@ -9665,7 +9773,7 @@ function EditTransactionModal({
       marginBottom: 18,
       lineHeight: 1.5
     }
-  }, "💡 Semua perubahan akan tercatat di ", /*#__PURE__*/React.createElement("strong", null, "Audit Log"), " dengan timestamp dan before/after lengkap."), loading ? /*#__PURE__*/React.createElement(Loader, {
+  }, "\uD83D\uDCA1 Semua perubahan akan tercatat di ", /*#__PURE__*/React.createElement("strong", null, "Audit Log"), " dengan timestamp dan before/after lengkap."), loading ? /*#__PURE__*/React.createElement(Loader, {
     text: "Memuat data..."
   }) : /*#__PURE__*/React.createElement("form", {
     onSubmit: handleSubmit
@@ -9744,7 +9852,7 @@ function EditTransactionModal({
         color: 'var(--red)',
         fontSize: 11
       }
-    }, "✕ Hapus")), /*#__PURE__*/React.createElement("div", {
+    }, "\u2715 Hapus")), /*#__PURE__*/React.createElement("div", {
       className: "form-row"
     }, /*#__PURE__*/React.createElement(Field, {
       label: "Karyawan *"
@@ -9757,7 +9865,7 @@ function EditTransactionModal({
       required: true
     }, /*#__PURE__*/React.createElement("option", {
       value: ""
-    }, "— Pilih —"), employees.map(e => /*#__PURE__*/React.createElement("option", {
+    }, "\u2014 Pilih \u2014"), employees.map(e => /*#__PURE__*/React.createElement("option", {
       key: e.id,
       value: e.id
     }, e.full_name, " (", e.job_title, ")")))), /*#__PURE__*/React.createElement(Field, {
@@ -9782,7 +9890,7 @@ function EditTransactionModal({
       required: true
     }, /*#__PURE__*/React.createElement("option", {
       value: ""
-    }, "— Pilih —"), SERVICES.map(s => /*#__PURE__*/React.createElement("option", {
+    }, "\u2014 Pilih \u2014"), SERVICES.map(s => /*#__PURE__*/React.createElement("option", {
       key: s.name,
       value: s.name
     }, s.name))))), /*#__PURE__*/React.createElement("div", {
@@ -9887,7 +9995,7 @@ function EditTransactionModal({
     }, /*#__PURE__*/React.createElement("input", {
       type: "text",
       className: "form-input",
-      value: "—",
+      value: "\u2014",
       disabled: true
     }))), item.service_name && /*#__PURE__*/React.createElement("div", {
       style: {
@@ -9955,7 +10063,7 @@ function EditTransactionModal({
         flexWrap: 'wrap',
         gap: 6
       }
-    }, /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("strong", null, "Kategori:"), " ", svc.category, " ·", /*#__PURE__*/React.createElement("strong", null, " Tipe komisi:"), ' ', svc.commission_type === 'percent' ? isHomeService ? 'Manual (HS mode)' : `${svc.baseRate}% (base)` : 'Manual Rp', isOT && !isHomeService && ' · ⚠️ Lembur', isHomeService && ' · 🏠 HS'), /*#__PURE__*/React.createElement("span", {
+    }, /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("strong", null, "Kategori:"), " ", svc.category, " \xB7", /*#__PURE__*/React.createElement("strong", null, " Tipe komisi:"), ' ', svc.commission_type === 'percent' ? isHomeService ? 'Manual (HS mode)' : `${svc.baseRate}% (base)` : 'Manual Rp', isOT && !isHomeService && ' · ⚠️ Lembur', isHomeService && ' · 🏠 HS'), /*#__PURE__*/React.createElement("span", {
       style: {
         fontWeight: 500,
         color: 'var(--plum)'
@@ -9980,7 +10088,7 @@ function EditTransactionModal({
       style: {
         fontSize: 10
       }
-    }, "👥 Kerjasama: ", (item.share_with?.length || 0) + 1, " karyawan"), /*#__PURE__*/React.createElement("button", {
+    }, "\uD83D\uDC65 Kerjasama: ", (item.share_with?.length || 0) + 1, " karyawan"), /*#__PURE__*/React.createElement("button", {
       type: "button",
       className: "btn btn-ghost btn-sm",
       onClick: () => {
@@ -10014,7 +10122,7 @@ function EditTransactionModal({
         marginBottom: 10,
         lineHeight: 1.5
       }
-    }, "💡 ", /*#__PURE__*/React.createElement("strong", null, "Treatment dikerjakan bersama."), " Harga & komisi akan dibagi sesuai persentase. Total harus = 100%."), /*#__PURE__*/React.createElement("div", {
+    }, "\uD83D\uDCA1 ", /*#__PURE__*/React.createElement("strong", null, "Treatment dikerjakan bersama."), " Harga & komisi akan dibagi sesuai persentase. Total harus = 100%."), /*#__PURE__*/React.createElement("div", {
       style: {
         display: 'flex',
         alignItems: 'center',
@@ -10031,7 +10139,7 @@ function EditTransactionModal({
         fontWeight: 500,
         color: 'var(--plum)'
       }
-    }, "👤 ", employees.find(e => e.id === item.employee_id)?.full_name || '(belum pilih)', /*#__PURE__*/React.createElement("div", {
+    }, "\uD83D\uDC64 ", employees.find(e => e.id === item.employee_id)?.full_name || '(belum pilih)', /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 10,
         color: 'var(--muted)'
@@ -10086,7 +10194,7 @@ function EditTransactionModal({
       }
     }, /*#__PURE__*/React.createElement("option", {
       value: ""
-    }, "— pilih karyawan partner —"), employees.filter(emp => emp.id !== item.employee_id && !(item.share_with || []).some((id, i) => i !== sidx && id === emp.id)).map(emp => /*#__PURE__*/React.createElement("option", {
+    }, "\u2014 pilih karyawan partner \u2014"), employees.filter(emp => emp.id !== item.employee_id && !(item.share_with || []).some((id, i) => i !== sidx && id === emp.id)).map(emp => /*#__PURE__*/React.createElement("option", {
       key: emp.id,
       value: emp.id
     }, emp.full_name, " ", emp.job_title ? `· ${emp.job_title}` : ''))), /*#__PURE__*/React.createElement("input", {
@@ -10132,7 +10240,7 @@ function EditTransactionModal({
         fontSize: 11,
         color: 'var(--red)'
       }
-    }, "✕"))), (() => {
+    }, "\u2715"))), (() => {
       const total = (item.share_percents || []).reduce((s, p) => s + (Number(p) || 0), 0);
       const isValid = Math.abs(total - 100) < 0.01;
       return /*#__PURE__*/React.createElement("div", {
@@ -10183,7 +10291,7 @@ function EditTransactionModal({
         style: {
           color: 'var(--plum)'
         }
-      }, fmtRp(splitPrice), " → komisi ", fmtRp(splitCom)));
+      }, fmtRp(splitPrice), " \u2192 komisi ", fmtRp(splitCom)));
     })))));
   }), /*#__PURE__*/React.createElement("button", {
     type: "button",
@@ -10225,7 +10333,7 @@ function EditTransactionModal({
       fontSize: 14,
       fontWeight: 500
     }
-  }, "💰 Klien sudah bayar DP"), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDCB0 Klien sudah bayar DP"), /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 11,
       color: 'var(--muted)'
@@ -10399,12 +10507,12 @@ function EditTransactionModal({
       style: {
         color: 'var(--amber)'
       }
-    }, "− DP ", dpMethod ? `(${getPaymentMethodLabel(dpMethod)})` : ''), /*#__PURE__*/React.createElement("span", {
+    }, "\u2212 DP ", dpMethod ? `(${getPaymentMethodLabel(dpMethod)})` : ''), /*#__PURE__*/React.createElement("span", {
       style: {
         fontWeight: 500,
         color: 'var(--amber)'
       }
-    }, "−", fmtRp(dp))), /*#__PURE__*/React.createElement("div", {
+    }, "\u2212", fmtRp(dp))), /*#__PURE__*/React.createElement("div", {
       style: {
         display: 'flex',
         justifyContent: 'space-between',
@@ -10428,7 +10536,7 @@ function EditTransactionModal({
         fontSize: 11,
         color: 'var(--red)'
       }
-    }, "⚠️ DP melebihi total transaksi")), /*#__PURE__*/React.createElement("div", {
+    }, "\u26A0\uFE0F DP melebihi total transaksi")), /*#__PURE__*/React.createElement("div", {
       className: "eyebrow",
       style: {
         fontSize: 9,
@@ -10505,7 +10613,7 @@ function EditTransactionModal({
       fontSize: 14,
       fontWeight: 500
     }
-  }, "💝 Ada tips dari client (transfer/QRIS)"), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDC9D Ada tips dari client (transfer/QRIS)"), /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 11,
       color: 'var(--muted)'
@@ -10539,7 +10647,7 @@ function EditTransactionModal({
       fontSize: 11,
       color: 'var(--red)'
     }
-  }, "✕ Hapus")), /*#__PURE__*/React.createElement(Field, {
+  }, "\u2715 Hapus")), /*#__PURE__*/React.createElement(Field, {
     label: "Beautician Penerima *"
   }, /*#__PURE__*/React.createElement("select", {
     className: "form-select",
@@ -10554,7 +10662,7 @@ function EditTransactionModal({
     }
   }, /*#__PURE__*/React.createElement("option", {
     value: ""
-  }, "— pilih beautician —"), employees.map(emp => /*#__PURE__*/React.createElement("option", {
+  }, "\u2014 pilih beautician \u2014"), employees.map(emp => /*#__PURE__*/React.createElement("option", {
     key: emp.id,
     value: emp.id
   }, emp.full_name, emp.job_title ? ` · ${emp.job_title}` : '')))), /*#__PURE__*/React.createElement("div", {
@@ -10624,7 +10732,7 @@ function EditTransactionModal({
     }, fmtRp(totalTips))) : null;
   })())), /*#__PURE__*/React.createElement(Card, {
     title: "Home Service",
-    sub: "Opsional — komisi treatment sudah termasuk dalam biaya HS"
+    sub: "Opsional \u2014 komisi treatment sudah termasuk dalam biaya HS"
   }, /*#__PURE__*/React.createElement("label", {
     style: {
       display: 'flex',
@@ -10669,7 +10777,7 @@ function EditTransactionModal({
       marginBottom: 12,
       lineHeight: 1.5
     }
-  }, "💡 ", /*#__PURE__*/React.createElement("strong", null, "Mode Home Service aktif"), " — komisi treatment otomatis di-set ke Rp 0."), /*#__PURE__*/React.createElement(Field, {
+  }, "\uD83D\uDCA1 ", /*#__PURE__*/React.createElement("strong", null, "Mode Home Service aktif"), " \u2014 komisi treatment otomatis di-set ke Rp 0."), /*#__PURE__*/React.createElement(Field, {
     label: "Biaya Home Service (Rp)",
     hint: "100% masuk komisi karyawan"
   }, /*#__PURE__*/React.createElement("input", {
@@ -10968,7 +11076,7 @@ function AddEmployeeModal({
     type: "button",
     onClick: onClose,
     className: "btn btn-ghost btn-sm"
-  }, "✕")), /*#__PURE__*/React.createElement("form", {
+  }, "\u2715")), /*#__PURE__*/React.createElement("form", {
     onSubmit: handleSubmit
   }, /*#__PURE__*/React.createElement("div", {
     style: {
@@ -11008,7 +11116,7 @@ function AddEmployeeModal({
     onChange: e => update({
       password: e.target.value
     }),
-    placeholder: "••••••••",
+    placeholder: "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022",
     required: true,
     minLength: 6,
     style: {
@@ -11093,7 +11201,7 @@ function AddEmployeeModal({
       lineHeight: 1.6,
       marginBottom: 14
     }
-  }, "💡 Untuk jabatan ", /*#__PURE__*/React.createElement("strong", null, form.job_title), ", gaji pokok & uang makan biasanya tidak diisi (compensation lewat profit sharing atau tunjangan lain). Bisa dikosongkan atau diisi sesuai kebijakan internal.") : null, /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDCA1 Untuk jabatan ", /*#__PURE__*/React.createElement("strong", null, form.job_title), ", gaji pokok & uang makan biasanya tidak diisi (compensation lewat profit sharing atau tunjangan lain). Bisa dikosongkan atau diisi sesuai kebijakan internal.") : null, /*#__PURE__*/React.createElement("div", {
     className: "form-row"
   }, /*#__PURE__*/React.createElement(Field, {
     label: "Gaji Pokok (Rp)",
@@ -11237,7 +11345,7 @@ function DeleteConfirmModal({
       marginBottom: 6,
       color: 'var(--red)'
     }
-  }, "⚠️ Konfirmasi Hapus"), /*#__PURE__*/React.createElement("h2", {
+  }, "\u26A0\uFE0F Konfirmasi Hapus"), /*#__PURE__*/React.createElement("h2", {
     style: {
       fontFamily: 'Cormorant Garamond, serif',
       fontSize: 26,
@@ -11623,7 +11731,7 @@ function EmployeesPage({
         color: 'var(--muted)',
         fontWeight: 400
       }
-    }, "—")), /*#__PURE__*/React.createElement("td", null, emp.is_active === false ? /*#__PURE__*/React.createElement("span", {
+    }, "\u2014")), /*#__PURE__*/React.createElement("td", null, emp.is_active === false ? /*#__PURE__*/React.createElement("span", {
       className: "badge badge-red"
     }, "nonaktif") : /*#__PURE__*/React.createElement("span", {
       className: "badge badge-green"
@@ -11696,7 +11804,7 @@ function EmployeesPage({
         color: '#fff',
         borderColor: 'var(--red)'
       }
-    }, "🗑"))));
+    }, "\uD83D\uDDD1"))));
   }))))), /*#__PURE__*/React.createElement(AddEmployeeModal, {
     open: showAddModal,
     onClose: () => setShowAddModal(false),
@@ -11830,7 +11938,7 @@ function ReportsPage({
       }
     },
     disabled: loading || !transactions.length
-  }, "📥 Export Excel")), /*#__PURE__*/React.createElement(Card, {
+  }, "\uD83D\uDCE5 Export Excel")), /*#__PURE__*/React.createElement(Card, {
     title: "Filter",
     sub: "Pilih periode & karyawan"
   }, /*#__PURE__*/React.createElement("div", {
@@ -11877,10 +11985,10 @@ function ReportsPage({
     onChange: e => setEmployeeFilter(e.target.value)
   }, /*#__PURE__*/React.createElement("option", {
     value: ""
-  }, "— Semua Karyawan —"), employees.map(emp => /*#__PURE__*/React.createElement("option", {
+  }, "\u2014 Semua Karyawan \u2014"), employees.map(emp => /*#__PURE__*/React.createElement("option", {
     key: emp.id,
     value: emp.id
-  }, emp.full_name, " · ", emp.job_title)))), /*#__PURE__*/React.createElement(Field, {
+  }, emp.full_name, " \xB7 ", emp.job_title)))), /*#__PURE__*/React.createElement(Field, {
     label: "Periode Aktif"
   }, /*#__PURE__*/React.createElement("input", {
     type: "text",
@@ -11928,7 +12036,7 @@ function ReportsPage({
   }), /*#__PURE__*/React.createElement(Metric, {
     label: "Lembur & Home Service",
     value: `${stats.overtimeTrxs} / ${stats.homeServiceTrxs}`,
-    sub: "lembur · home service"
+    sub: "lembur \xB7 home service"
   })), /*#__PURE__*/React.createElement(Card, {
     title: "Aliran Uang",
     sub: "Breakdown pemasukan per metode pembayaran"
@@ -11988,7 +12096,7 @@ function ReportsPage({
         fontSize: 11,
         color: 'var(--mauve)'
       }
-    }, "›")), /*#__PURE__*/React.createElement("div", {
+    }, "\u203A")), /*#__PURE__*/React.createElement("div", {
       style: {
         fontFamily: 'Cormorant Garamond, serif',
         fontSize: 22,
@@ -12015,7 +12123,7 @@ function ReportsPage({
         color: 'var(--amber)',
         marginTop: 4
       }
-    }, "💰 ", pf.dp_count, " via DP · ", pf.full_count, " pelunasan/full"));
+    }, "\uD83D\uDCB0 ", pf.dp_count, " via DP \xB7 ", pf.full_count, " pelunasan/full"));
   })), /*#__PURE__*/React.createElement("div", {
     style: {
       padding: '12px 16px',
@@ -12119,10 +12227,10 @@ function ReportsPage({
         color: 'var(--muted)',
         marginTop: 3
       }
-    }, matched.length, " transaksi · Total ", fmtRp(methodTotal))), /*#__PURE__*/React.createElement("button", {
+    }, matched.length, " transaksi \xB7 Total ", fmtRp(methodTotal))), /*#__PURE__*/React.createElement("button", {
       className: "btn btn-ghost btn-sm",
       onClick: () => setFlowDetailMethod(null)
-    }, "✕ Tutup")), /*#__PURE__*/React.createElement("div", {
+    }, "\u2715 Tutup")), /*#__PURE__*/React.createElement("div", {
       style: {
         overflowY: 'auto',
         padding: '12px 16px'
@@ -12249,10 +12357,10 @@ function ReportsPage({
         color: 'var(--muted)',
         marginTop: 3
       }
-    }, sorted.length, " transaksi · Total ", fmtRp(stats.totalRevenue))), /*#__PURE__*/React.createElement("button", {
+    }, sorted.length, " transaksi \xB7 Total ", fmtRp(stats.totalRevenue))), /*#__PURE__*/React.createElement("button", {
       className: "btn btn-ghost btn-sm",
       onClick: () => setShowOmsetDetail(false)
-    }, "✕ Tutup")), /*#__PURE__*/React.createElement("div", {
+    }, "\u2715 Tutup")), /*#__PURE__*/React.createElement("div", {
       style: {
         overflowY: 'auto',
         padding: '12px 16px'
@@ -12645,7 +12753,7 @@ function KasPage({
   return /*#__PURE__*/React.createElement("div", {
     className: "page"
   }, /*#__PURE__*/React.createElement(PageHeader, {
-    title: "Kas — Uang Keluar",
+    title: "Kas \u2014 Uang Keluar",
     sub: branchName || (isSuper ? 'Pilih cabang di pojok kanan atas' : 'Cabang')
   }), !effectiveBranchId && isSuper && /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement(Empty, {
     title: "Pilih Cabang",
@@ -12682,7 +12790,7 @@ function KasPage({
     onChange: e => setCustomTo(e.target.value)
   })))), /*#__PURE__*/React.createElement(Card, {
     title: "Saldo Kas",
-    sub: "Uang masuk (transaksi + tips) − uang keluar (pengeluaran) per metode"
+    sub: "Uang masuk (transaksi + tips) \u2212 uang keluar (pengeluaran) per metode"
   }, loading ? /*#__PURE__*/React.createElement(Loader, {
     text: "Menghitung saldo..."
   }) : balance && balance.byMethod.length > 0 ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
@@ -12751,7 +12859,7 @@ function KasPage({
       opacity: 0.6,
       marginTop: 2
     }
-  }, "Masuk ", fmtRp(balance.totalIn), " · Keluar ", fmtRp(balance.totalOut))), /*#__PURE__*/React.createElement("div", {
+  }, "Masuk ", fmtRp(balance.totalIn), " \xB7 Keluar ", fmtRp(balance.totalOut))), /*#__PURE__*/React.createElement("div", {
     style: {
       fontFamily: "'Cormorant Garamond', serif",
       fontSize: 28,
@@ -12913,7 +13021,7 @@ function KasPage({
       color: 'var(--muted)',
       marginTop: 3
     }
-  }, fmtDate(e.date), " · ", getPaymentMethodIcon(e.payment_method), " ", getPaymentMethodLabel(e.payment_method), e.notes ? ` · ${e.notes}` : '')), /*#__PURE__*/React.createElement("div", {
+  }, fmtDate(e.date), " \xB7 ", getPaymentMethodIcon(e.payment_method), " ", getPaymentMethodLabel(e.payment_method), e.notes ? ` · ${e.notes}` : '')), /*#__PURE__*/React.createElement("div", {
     style: {
       textAlign: 'right',
       marginLeft: 12
@@ -12925,7 +13033,7 @@ function KasPage({
       fontSize: 15,
       whiteSpace: 'nowrap'
     }
-  }, "−", fmtRp(e.amount)), isAdmin && /*#__PURE__*/React.createElement("div", {
+  }, "\u2212", fmtRp(e.amount)), isAdmin && /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'flex',
       gap: 4,
@@ -12939,7 +13047,7 @@ function KasPage({
       fontSize: 11
     },
     onClick: () => startEdit(e)
-  }, "✏️"), /*#__PURE__*/React.createElement("button", {
+  }, "\u270F\uFE0F"), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
     style: {
       padding: '2px 8px',
@@ -12947,7 +13055,7 @@ function KasPage({
       color: 'var(--red)'
     },
     onClick: () => setDeleteTarget(e)
-  }, "🗑")))))))), deleteTarget && /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDDD1")))))))), deleteTarget && /*#__PURE__*/React.createElement("div", {
     style: {
       position: 'fixed',
       inset: 0,
@@ -12981,7 +13089,7 @@ function KasPage({
       color: 'var(--muted)',
       marginBottom: 18
     }
-  }, "\"", deleteTarget.description, "\" — ", fmtRp(deleteTarget.amount), ". Tindakan ini tidak bisa dibatalkan."), /*#__PURE__*/React.createElement("div", {
+  }, "\"", deleteTarget.description, "\" \u2014 ", fmtRp(deleteTarget.amount), ". Tindakan ini tidak bisa dibatalkan."), /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'flex',
       gap: 8
@@ -13213,11 +13321,11 @@ function AdjustAttendanceModal({
       color: 'var(--muted)',
       marginTop: 4
     }
-  }, employee.job_title, " · Gaji pokok ", fmtRp(employee.base_salary))), /*#__PURE__*/React.createElement("button", {
+  }, employee.job_title, " \xB7 Gaji pokok ", fmtRp(employee.base_salary))), /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: onClose,
     className: "btn btn-ghost btn-sm"
-  }, "✕")), /*#__PURE__*/React.createElement("form", {
+  }, "\u2715")), /*#__PURE__*/React.createElement("form", {
     onSubmit: handleSubmit
   }, /*#__PURE__*/React.createElement("div", {
     style: {
@@ -13229,7 +13337,7 @@ function AdjustAttendanceModal({
       marginBottom: 18,
       lineHeight: 1.6
     }
-  }, /*#__PURE__*/React.createElement("strong", null, "Aturan JBB:"), /*#__PURE__*/React.createElement("br", null), "• Cuti tahunan, sakit + surat dokter → ", /*#__PURE__*/React.createElement("strong", null, "tidak potong gaji"), /*#__PURE__*/React.createElement("br", null), "• Absen tanpa surat / izin pribadi → ", /*#__PURE__*/React.createElement("strong", null, "potong gaji harian"), " (1×)", /*#__PURE__*/React.createElement("br", null), "• Absen di hari weekend (Sabtu/Minggu) → ", /*#__PURE__*/React.createElement("strong", null, "potong 2× gaji harian"), /*#__PURE__*/React.createElement("br", null), "• Standar hari kerja: 26 hari/bulan"), /*#__PURE__*/React.createElement(Field, {
+  }, /*#__PURE__*/React.createElement("strong", null, "Aturan JBB:"), /*#__PURE__*/React.createElement("br", null), "\u2022 Cuti tahunan, sakit + surat dokter \u2192 ", /*#__PURE__*/React.createElement("strong", null, "tidak potong gaji"), /*#__PURE__*/React.createElement("br", null), "\u2022 Absen tanpa surat / izin pribadi \u2192 ", /*#__PURE__*/React.createElement("strong", null, "potong gaji harian"), " (1\xD7)", /*#__PURE__*/React.createElement("br", null), "\u2022 Absen di hari weekend (Sabtu/Minggu) \u2192 ", /*#__PURE__*/React.createElement("strong", null, "potong 2\xD7 gaji harian"), /*#__PURE__*/React.createElement("br", null), "\u2022 Standar hari kerja: 26 hari/bulan"), /*#__PURE__*/React.createElement(Field, {
     label: "Standar Hari Kerja",
     hint: "Default 26 hari (libur 1x/minggu). Ini pembagi gaji harian."
   }, /*#__PURE__*/React.createElement("input", {
@@ -13242,8 +13350,8 @@ function AdjustAttendanceModal({
     min: "1",
     max: "31"
   })), /*#__PURE__*/React.createElement(Field, {
-    label: "Hari Kerja Aktual (opsional — karyawan baru)",
-    hint: "Isi HANYA jika karyawan baru masuk pertengahan periode. Contoh: baru kerja 7 hari → gaji proporsional 7/standar. Kosongkan untuk karyawan normal."
+    label: "Hari Kerja Aktual (opsional \u2014 karyawan baru)",
+    hint: "Isi HANYA jika karyawan baru masuk pertengahan periode. Contoh: baru kerja 7 hari \u2192 gaji proporsional 7/standar. Kosongkan untuk karyawan normal."
   }, /*#__PURE__*/React.createElement("input", {
     type: "number",
     className: "form-input",
@@ -13264,7 +13372,7 @@ function AdjustAttendanceModal({
       marginTop: -6,
       marginBottom: 14
     }
-  }, "💡 Gaji proporsional: ", preview.actualWorkDays, " dari ", Number(form.standard_work_days) || 26, " hari = ", fmtRp(preview.actualSalary), " (dari ", fmtRp(Number(employee.base_salary) || 0), ")", /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDCA1 Gaji proporsional: ", preview.actualWorkDays, " dari ", Number(form.standard_work_days) || 26, " hari = ", fmtRp(preview.actualSalary), " (dari ", fmtRp(Number(employee.base_salary) || 0), ")", /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 11,
       color: 'var(--muted)',
@@ -13353,7 +13461,7 @@ function AdjustAttendanceModal({
         marginBottom: 8,
         color: 'var(--plum)'
       }
-    }, "Perhitungan absen: ", std, " hari kerja − ", attendance.days_present, " hadir", cuti > 0 ? ` − ${cuti} cuti` : '', sakit > 0 ? ` − ${sakit} sakit` : '', ' = ', /*#__PURE__*/React.createElement("strong", null, saranAbsen, " hari absen tanpa keterangan")), /*#__PURE__*/React.createElement("button", {
+    }, "Perhitungan absen: ", std, " hari kerja \u2212 ", attendance.days_present, " hadir", cuti > 0 ? ` − ${cuti} cuti` : '', sakit > 0 ? ` − ${sakit} sakit` : '', ' = ', /*#__PURE__*/React.createElement("strong", null, saranAbsen, " hari absen tanpa keterangan")), /*#__PURE__*/React.createElement("button", {
       type: "button",
       className: 'btn btn-sm ' + (sudahSama ? 'btn-ghost' : 'btn-primary'),
       disabled: sudahSama,
@@ -13389,20 +13497,20 @@ function AdjustAttendanceModal({
         style: {
           color: 'var(--red)'
         }
-      }, " · ", lewat, " kali lewat jatah, dihitung telat") : /*#__PURE__*/React.createElement("span", {
+      }, " \xB7 ", lewat, " kali lewat jatah, dihitung telat") : /*#__PURE__*/React.createElement("span", {
         style: {
           color: 'var(--hijau)'
         }
-      }, " · masih aman")), /*#__PURE__*/React.createElement("div", {
+      }, " \xB7 masih aman")), /*#__PURE__*/React.createElement("div", {
         style: {
           marginBottom: 8,
           color: 'var(--plum)'
         }
-      }, lewat > 0 && /*#__PURE__*/React.createElement("div", null, "Lewat jatah toleransi: ", lewat, " hari × ", fmtRp(attendance.tolerance_over_penalty_per_day || 5000), ' = ', /*#__PURE__*/React.createElement("strong", {
+      }, lewat > 0 && /*#__PURE__*/React.createElement("div", null, "Lewat jatah toleransi: ", lewat, " hari \xD7 ", fmtRp(attendance.tolerance_over_penalty_per_day || 5000), ' = ', /*#__PURE__*/React.createElement("strong", {
         style: {
           color: 'var(--red)'
         }
-      }, fmtRp(attendance.tolerance_over_deduction || 0))), atas10 > 0 && /*#__PURE__*/React.createElement("div", null, "Terlambat di atas 10:00: ", atas10, " hari × ", fmtRp(attendance.late_penalty_per_day || 15000), ' = ', /*#__PURE__*/React.createElement("strong", {
+      }, fmtRp(attendance.tolerance_over_deduction || 0))), atas10 > 0 && /*#__PURE__*/React.createElement("div", null, "Terlambat di atas 10:00: ", atas10, " hari \xD7 ", fmtRp(attendance.late_penalty_per_day || 15000), ' = ', /*#__PURE__*/React.createElement("strong", {
         style: {
           color: 'var(--red)'
         }
@@ -13472,7 +13580,7 @@ function AdjustAttendanceModal({
     }
   }, /*#__PURE__*/React.createElement(Field, {
     label: "Absen (hari biasa)",
-    hint: "Senin–Jumat · POTONG GAJI 1×",
+    hint: "Senin\u2013Jumat \xB7 POTONG GAJI 1\xD7",
     error: null
   }, /*#__PURE__*/React.createElement("input", {
     type: "number",
@@ -13489,7 +13597,7 @@ function AdjustAttendanceModal({
     } : {}
   })), /*#__PURE__*/React.createElement(Field, {
     label: "Absen Weekend (Sabtu/Minggu)",
-    hint: "POTONG GAJI 2×",
+    hint: "POTONG GAJI 2\xD7",
     error: null
   }, /*#__PURE__*/React.createElement("input", {
     type: "number",
@@ -13515,7 +13623,7 @@ function AdjustAttendanceModal({
       lineHeight: 1.7,
       border: '1px solid var(--amber)'
     }
-  }, /*#__PURE__*/React.createElement("strong", null, "⚠️ Potongan gaji aktif:"), /*#__PURE__*/React.createElement("br", null), "Gaji pokok ", fmtRp(employee.base_salary), " → ", /*#__PURE__*/React.createElement("strong", {
+  }, /*#__PURE__*/React.createElement("strong", null, "\u26A0\uFE0F Potongan gaji aktif:"), /*#__PURE__*/React.createElement("br", null), "Gaji pokok ", fmtRp(employee.base_salary), " \u2192 ", /*#__PURE__*/React.createElement("strong", {
     style: {
       color: 'var(--red)'
     }
@@ -13524,7 +13632,7 @@ function AdjustAttendanceModal({
       fontSize: 11,
       color: 'var(--muted)'
     }
-  }, "Gaji harian: ", fmtRp(preview.dailyWage), " (", fmtRp(employee.base_salary), " / ", form.standard_work_days, " hari)", /*#__PURE__*/React.createElement("br", null), Number(form.unpaid_leave_days) > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, "Absen biasa: ", form.unpaid_leave_days, " × ", fmtRp(preview.dailyWage), " = ", fmtRp(Number(form.unpaid_leave_days) * preview.dailyWage), /*#__PURE__*/React.createElement("br", null)), Number(form.unpaid_leave_weekend_days) > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, "Absen weekend: ", form.unpaid_leave_weekend_days, " × 2 × ", fmtRp(preview.dailyWage), " = ", fmtRp(Number(form.unpaid_leave_weekend_days) * 2 * preview.dailyWage), /*#__PURE__*/React.createElement("br", null)), "Total potongan: ", /*#__PURE__*/React.createElement("strong", {
+  }, "Gaji harian: ", fmtRp(preview.dailyWage), " (", fmtRp(employee.base_salary), " / ", form.standard_work_days, " hari)", /*#__PURE__*/React.createElement("br", null), Number(form.unpaid_leave_days) > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, "Absen biasa: ", form.unpaid_leave_days, " \xD7 ", fmtRp(preview.dailyWage), " = ", fmtRp(Number(form.unpaid_leave_days) * preview.dailyWage), /*#__PURE__*/React.createElement("br", null)), Number(form.unpaid_leave_weekend_days) > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, "Absen weekend: ", form.unpaid_leave_weekend_days, " \xD7 2 \xD7 ", fmtRp(preview.dailyWage), " = ", fmtRp(Number(form.unpaid_leave_weekend_days) * 2 * preview.dailyWage), /*#__PURE__*/React.createElement("br", null)), "Total potongan: ", /*#__PURE__*/React.createElement("strong", {
     style: {
       color: 'var(--red)'
     }
@@ -13534,7 +13642,7 @@ function AdjustAttendanceModal({
       margin: '8px 0',
       opacity: 0.5
     }
-  }), "Uang makan ", fmtRp(preview.mealFull), " → ", /*#__PURE__*/React.createElement("strong", {
+  }), "Uang makan ", fmtRp(preview.mealFull), " \u2192 ", /*#__PURE__*/React.createElement("strong", {
     style: {
       color: 'var(--red)'
     }
@@ -13864,14 +13972,14 @@ function PayrollPage({
     className: "btn btn-ghost btn-sm",
     onClick: handleExportExcel,
     disabled: loading || !rows.length
-  }, "📥 Export Excel"), /*#__PURE__*/React.createElement("button", {
+  }, "\uD83D\uDCE5 Export Excel"), /*#__PURE__*/React.createElement("button", {
     type: "button",
     className: "btn btn-primary btn-sm",
     onClick: handlePrintAllSlips,
     disabled: loading || !rows.length
-  }, "🖨 Print Semua Slip")), /*#__PURE__*/React.createElement(Card, {
+  }, "\uD83D\uDDA8 Print Semua Slip")), /*#__PURE__*/React.createElement(Card, {
     title: "Pilih Periode",
-    sub: "Periode payroll 26 → 25 bulan berikutnya"
+    sub: "Periode payroll 26 \u2192 25 bulan berikutnya"
   }, /*#__PURE__*/React.createElement("div", {
     className: "form-row"
   }, /*#__PURE__*/React.createElement(Field, {
@@ -13991,7 +14099,7 @@ function PayrollPage({
         fontSize: 9,
         padding: '2px 8px'
       }
-    }, "✓ Approved")), /*#__PURE__*/React.createElement("span", {
+    }, "\u2713 Approved")), /*#__PURE__*/React.createElement("span", {
       className: "badge badge-mauve",
       style: {
         fontSize: 10,
@@ -14014,7 +14122,7 @@ function PayrollPage({
         color: 'var(--red)',
         fontFamily: 'JetBrains Mono, monospace'
       }
-    }, "−", fmtRp(p.salary_deduction))) : fmtRpOrDash(p.base_salary_actual)), /*#__PURE__*/React.createElement("td", {
+    }, "\u2212", fmtRp(p.salary_deduction))) : fmtRpOrDash(p.base_salary_actual)), /*#__PURE__*/React.createElement("td", {
       className: "table-numeric"
     }, fmtRpOrDash(p.meal_allowance)), /*#__PURE__*/React.createElement("td", {
       className: "table-numeric"
@@ -14034,7 +14142,7 @@ function PayrollPage({
       style: {
         color: 'var(--muted)'
       }
-    }, "—")), /*#__PURE__*/React.createElement("td", {
+    }, "\u2014")), /*#__PURE__*/React.createElement("td", {
       style: {
         fontSize: 11
       }
@@ -14066,7 +14174,7 @@ function PayrollPage({
       style: {
         color: 'var(--red)'
       }
-    }, "−", fmtRp(p.extra_deduction)) : '—'), /*#__PURE__*/React.createElement("td", {
+    }, "\u2212", fmtRp(p.extra_deduction)) : '—'), /*#__PURE__*/React.createElement("td", {
       className: "table-numeric",
       style: {
         fontWeight: 600,
@@ -14095,7 +14203,7 @@ function PayrollPage({
         adjustment: adj
       }),
       title: "Print slip gaji karyawan ini"
-    }, "🖨 Slip"), isApproved ? /*#__PURE__*/React.createElement("button", {
+    }, "\uD83D\uDDA8 Slip"), isApproved ? /*#__PURE__*/React.createElement("button", {
       className: "btn btn-ghost btn-sm",
       onClick: () => handleUnapproveSlip({
         employee: emp,
@@ -14105,7 +14213,7 @@ function PayrollPage({
       style: {
         color: 'var(--red)'
       }
-    }, "↺ Un-approve") : /*#__PURE__*/React.createElement("button", {
+    }, "\u21BA Un-approve") : /*#__PURE__*/React.createElement("button", {
       className: "btn btn-primary btn-sm",
       onClick: () => handleApproveSlip({
         employee: emp,
@@ -14113,7 +14221,7 @@ function PayrollPage({
       }),
       title: "Approve slip (jadi OFFICIAL tanpa watermark)",
       disabled: !adj
-    }, "✓ Approve"))));
+    }, "\u2713 Approve"))));
   }), /*#__PURE__*/React.createElement("tr", {
     style: {
       background: 'var(--mauve-tint)',
@@ -14277,7 +14385,7 @@ function AuditLogPage({
       color: 'var(--plum)',
       lineHeight: 1.6
     }
-  }, /*#__PURE__*/React.createElement("strong", null, "🔒 Audit Log Otomatis:"), " setiap perubahan data (input transaksi, edit karyawan, hapus, dll) tercatat di sini dengan timestamp & siapa yang melakukan. Tidak bisa dihapus atau dimanipulasi."), summary && /*#__PURE__*/React.createElement("div", {
+  }, /*#__PURE__*/React.createElement("strong", null, "\uD83D\uDD12 Audit Log Otomatis:"), " setiap perubahan data (input transaksi, edit karyawan, hapus, dll) tercatat di sini dengan timestamp & siapa yang melakukan. Tidak bisa dihapus atau dimanipulasi."), summary && /*#__PURE__*/React.createElement("div", {
     className: "metrics-grid",
     style: {
       marginBottom: 20
@@ -14335,7 +14443,7 @@ function AuditLogPage({
     onChange: e => setFilterAction(e.target.value)
   }, /*#__PURE__*/React.createElement("option", {
     value: ""
-  }, "— Semua —"), /*#__PURE__*/React.createElement("option", {
+  }, "\u2014 Semua \u2014"), /*#__PURE__*/React.createElement("option", {
     value: "INSERT"
   }, "Tambah (INSERT)"), /*#__PURE__*/React.createElement("option", {
     value: "UPDATE"
@@ -14349,7 +14457,7 @@ function AuditLogPage({
     onChange: e => setFilterBranch(e.target.value)
   }, /*#__PURE__*/React.createElement("option", {
     value: ""
-  }, "— Semua Cabang —"), branches.map(b => /*#__PURE__*/React.createElement("option", {
+  }, "\u2014 Semua Cabang \u2014"), branches.map(b => /*#__PURE__*/React.createElement("option", {
     key: b.id,
     value: b.id
   }, b.name)))))), /*#__PURE__*/React.createElement(Card, {
@@ -14412,14 +14520,14 @@ function AuditLogPage({
         flexWrap: 'wrap',
         fontFamily: 'JetBrains Mono, monospace'
       }
-    }, /*#__PURE__*/React.createElement("span", null, fmtTimestamp(log.created_at)), log.branch_name && /*#__PURE__*/React.createElement("span", null, "• ", log.branch_name), log.changed_by_role && /*#__PURE__*/React.createElement("span", null, "• ", log.changed_by_role))), /*#__PURE__*/React.createElement("span", {
+    }, /*#__PURE__*/React.createElement("span", null, fmtTimestamp(log.created_at)), log.branch_name && /*#__PURE__*/React.createElement("span", null, "\u2022 ", log.branch_name), log.changed_by_role && /*#__PURE__*/React.createElement("span", null, "\u2022 ", log.changed_by_role))), /*#__PURE__*/React.createElement("span", {
       style: {
         color: 'var(--muted)',
         fontSize: 14,
         transform: isExpanded ? 'rotate(90deg)' : 'rotate(0deg)',
         transition: 'transform 0.2s'
       }
-    }, "▶")), isExpanded && /*#__PURE__*/React.createElement("div", {
+    }, "\u25B6")), isExpanded && /*#__PURE__*/React.createElement("div", {
       style: {
         padding: '12px 14px',
         borderTop: '1px solid var(--line)',
@@ -14517,7 +14625,7 @@ function AuditLogPage({
         marginBottom: 8,
         color: 'var(--red)'
       }
-    }, "⚠️ Data yang Dihapus"), /*#__PURE__*/React.createElement("div", {
+    }, "\u26A0\uFE0F Data yang Dihapus"), /*#__PURE__*/React.createElement("div", {
       style: {
         display: 'grid',
         gridTemplateColumns: 'repeat(auto-fit,minmax(200px,1fr))',
@@ -14732,10 +14840,10 @@ function EmployeeDashboardView({
       flexWrap: 'wrap',
       gap: 10
     }
-  }, /*#__PURE__*/React.createElement("span", null, "🔍 ", /*#__PURE__*/React.createElement("strong", null, "Mode Lihat:"), " ", employee.full_name, " (", employee.job_title, ") — sebagai ", getRoleLabel(profile.role)), /*#__PURE__*/React.createElement("button", {
+  }, /*#__PURE__*/React.createElement("span", null, "\uD83D\uDD0D ", /*#__PURE__*/React.createElement("strong", null, "Mode Lihat:"), " ", employee.full_name, " (", employee.job_title, ") \u2014 sebagai ", getRoleLabel(profile.role)), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
     onClick: onBack
-  }, "← Kembali")), /*#__PURE__*/React.createElement(PageHeader, {
+  }, "\u2190 Kembali")), /*#__PURE__*/React.createElement(PageHeader, {
     title: isAdminViewing ? `Dashboard ${firstName}` : `Halo, ${firstName}`,
     sub: `${employee.job_title || ''} · ${branch?.name || '—'}`
   }), loading ? /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement(Loader, {
@@ -14834,16 +14942,16 @@ function EmployeeDashboardView({
   }, !isAdminViewing && /*#__PURE__*/React.createElement("button", {
     className: "btn btn-primary btn-sm",
     onClick: handlePrintMySlip
-  }, "🖨 Print Slip ", selectedPeriod?.label || '', " ", !isApproved && '(Preview)'), isAdminViewing && onViewPayroll && /*#__PURE__*/React.createElement("button", {
+  }, "\uD83D\uDDA8 Print Slip ", selectedPeriod?.label || '', " ", !isApproved && '(Preview)'), isAdminViewing && onViewPayroll && /*#__PURE__*/React.createElement("button", {
     className: "btn btn-primary btn-sm",
     onClick: onViewPayroll
-  }, "💰 Lihat Detail Gaji"), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDCB0 Lihat Detail Gaji"), /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 11,
       color: 'var(--muted)',
       lineHeight: 1.5
     }
-  }, isApproved ? /*#__PURE__*/React.createElement(React.Fragment, null, "✓ Slip sudah di-approve admin · final") : isCurrentPeriod ? /*#__PURE__*/React.createElement(React.Fragment, null, "⚠️ Estimasi real-time, belum di-approve admin") : /*#__PURE__*/React.createElement(React.Fragment, null, "⚠️ Periode sudah lewat tapi belum di-approve admin"))))), /*#__PURE__*/React.createElement(Card, {
+  }, isApproved ? /*#__PURE__*/React.createElement(React.Fragment, null, "\u2713 Slip sudah di-approve admin \xB7 final") : isCurrentPeriod ? /*#__PURE__*/React.createElement(React.Fragment, null, "\u26A0\uFE0F Estimasi real-time, belum di-approve admin") : /*#__PURE__*/React.createElement(React.Fragment, null, "\u26A0\uFE0F Periode sudah lewat tapi belum di-approve admin"))))), /*#__PURE__*/React.createElement(Card, {
     title: "Cuti Tahunan",
     sub: `Tahun ${new Date().getFullYear()}`
   }, /*#__PURE__*/React.createElement("div", {
@@ -14993,7 +15101,7 @@ function EmployeeDashboardView({
   }, /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost",
     onClick: onViewTransactions
-  }, "📋 Lihat Semua Transaksi Saya")))));
+  }, "\uD83D\uDCCB Lihat Semua Transaksi Saya")))));
 }
 
 // =====================================================
@@ -15310,7 +15418,7 @@ function PhotoUploadField({
       color: '#4a7c59',
       fontSize: 9
     }
-  }, "✓ Uploaded")), hint && /*#__PURE__*/React.createElement("div", {
+  }, "\u2713 Uploaded")), hint && /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 11,
       color: 'var(--muted)',
@@ -15356,13 +15464,13 @@ function PhotoUploadField({
     onClick: () => cameraInputRef.current?.click(),
     disabled: uploading || disabled,
     title: "Ambil foto dengan kamera"
-  }, "📷 Kamera"), /*#__PURE__*/React.createElement("button", {
+  }, "\uD83D\uDCF7 Kamera"), /*#__PURE__*/React.createElement("button", {
     type: "button",
     className: "btn btn-ghost btn-sm",
     onClick: () => galleryInputRef.current?.click(),
     disabled: uploading || disabled,
     title: "Pilih dari galeri / file"
-  }, "🖼 Galeri"), existingPhoto && /*#__PURE__*/React.createElement("button", {
+  }, "\uD83D\uDDBC Galeri"), existingPhoto && /*#__PURE__*/React.createElement("button", {
     type: "button",
     className: "btn btn-ghost btn-sm",
     onClick: handleDelete,
@@ -15370,12 +15478,12 @@ function PhotoUploadField({
     style: {
       color: 'var(--red)'
     }
-  }, "🗑 Hapus"))) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDDD1 Hapus"))) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 36,
       marginBottom: 8
     }
-  }, "📸"), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDCF8"), /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 13,
       color: 'var(--plum)',
@@ -15415,7 +15523,7 @@ function PhotoUploadField({
     onClick: () => galleryInputRef.current?.click(),
     disabled: uploading || disabled || !transactionId,
     title: "Pilih dari galeri / file"
-  }, "🖼 Galeri")), !transactionId && /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDDBC Galeri")), !transactionId && /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 10,
       color: 'var(--muted)',
@@ -15573,7 +15681,7 @@ function PhotoGalleryModal({
     style: {
       marginBottom: 6
     }
-  }, "📸 Foto Treatment"), /*#__PURE__*/React.createElement("h2", {
+  }, "\uD83D\uDCF8 Foto Treatment"), /*#__PURE__*/React.createElement("h2", {
     style: {
       fontFamily: 'Cormorant Garamond, serif',
       fontSize: 24,
@@ -15586,11 +15694,11 @@ function PhotoGalleryModal({
       color: 'var(--muted)',
       marginTop: 4
     }
-  }, fmtDate(trx.date), " · ", fmtTime(trx.start_time), " · ", trx.branch?.name)), /*#__PURE__*/React.createElement("button", {
+  }, fmtDate(trx.date), " \xB7 ", fmtTime(trx.start_time), " \xB7 ", trx.branch?.name)), /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: onClose,
     className: "btn btn-ghost btn-sm"
-  }, "✕")), loading ? /*#__PURE__*/React.createElement(Loader, {
+  }, "\u2715")), loading ? /*#__PURE__*/React.createElement(Loader, {
     text: "Memuat foto..."
   }) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     style: {
@@ -15636,10 +15744,10 @@ function PhotoGalleryModal({
   }, /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
     onClick: () => downloadPhoto(beforePhoto)
-  }, "⬇ Download"), /*#__PURE__*/React.createElement("button", {
+  }, "\u2B07 Download"), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
     onClick: () => shareWA(beforePhoto)
-  }, "💬 WA"), isAdmin && /*#__PURE__*/React.createElement("button", {
+  }, "\uD83D\uDCAC WA"), isAdmin && /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
     onClick: () => handleMarkMarketing(beforePhoto, !beforePhoto.is_marketing_approved),
     style: beforePhoto.is_marketing_approved ? {
@@ -15660,7 +15768,7 @@ function PhotoGalleryModal({
     style: {
       color: 'var(--red)'
     }
-  }, "🗑 Hapus")), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDDD1 Hapus")), /*#__PURE__*/React.createElement("div", {
     style: {
       padding: '4px 10px 10px',
       fontSize: 10,
@@ -15668,7 +15776,7 @@ function PhotoGalleryModal({
     }
   }, "Upload: ", beforePhoto.uploaded_at ? new Date(beforePhoto.uploaded_at).toLocaleString('id-ID') : '—')) : /*#__PURE__*/React.createElement(PhotoUploadField, {
     label: "Foto Before",
-    hint: "Optional — foto sebelum treatment kalau sempat",
+    hint: "Optional \u2014 foto sebelum treatment kalau sempat",
     photoType: "before",
     existingPhoto: null,
     transactionId: transactionId,
@@ -15685,7 +15793,7 @@ function PhotoGalleryModal({
       color: 'var(--red)',
       marginLeft: 6
     }
-  }, "⚠️ wajib upload")), afterPhoto?.signedUrl ? /*#__PURE__*/React.createElement("div", {
+  }, "\u26A0\uFE0F wajib upload")), afterPhoto?.signedUrl ? /*#__PURE__*/React.createElement("div", {
     style: {
       borderRadius: 10,
       overflow: 'hidden',
@@ -15711,10 +15819,10 @@ function PhotoGalleryModal({
   }, /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
     onClick: () => downloadPhoto(afterPhoto)
-  }, "⬇ Download"), /*#__PURE__*/React.createElement("button", {
+  }, "\u2B07 Download"), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
     onClick: () => shareWA(afterPhoto)
-  }, "💬 WA"), isAdmin && /*#__PURE__*/React.createElement("button", {
+  }, "\uD83D\uDCAC WA"), isAdmin && /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
     onClick: () => handleMarkMarketing(afterPhoto, !afterPhoto.is_marketing_approved),
     style: afterPhoto.is_marketing_approved ? {
@@ -15735,7 +15843,7 @@ function PhotoGalleryModal({
     style: {
       color: 'var(--red)'
     }
-  }, "🗑 Hapus")), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDDD1 Hapus")), /*#__PURE__*/React.createElement("div", {
     style: {
       padding: '4px 10px 10px',
       fontSize: 10,
@@ -15756,7 +15864,7 @@ function PhotoGalleryModal({
       marginBottom: 6,
       color: 'var(--amber)'
     }
-  }, "⚠️ Foto di-skip"), /*#__PURE__*/React.createElement("div", null, "Alasan: ", trx.photo_skip_reason)) : /*#__PURE__*/React.createElement(PhotoUploadField, {
+  }, "\u26A0\uFE0F Foto di-skip"), /*#__PURE__*/React.createElement("div", null, "Alasan: ", trx.photo_skip_reason)) : /*#__PURE__*/React.createElement(PhotoUploadField, {
     label: "Foto After",
     hint: "Wajib upload. Bisa pakai kamera HP atau pilih dari galeri.",
     photoType: "after",
@@ -15776,7 +15884,7 @@ function PhotoGalleryModal({
     onChange: e => setSkipReason(e.target.value)
   }, /*#__PURE__*/React.createElement("option", {
     value: ""
-  }, "— Pilih —"), /*#__PURE__*/React.createElement("option", {
+  }, "\u2014 Pilih \u2014"), /*#__PURE__*/React.createElement("option", {
     value: "Klien tolak difoto"
   }, "Klien tolak difoto"), /*#__PURE__*/React.createElement("option", {
     value: "Foto tidak terambil karena alasan teknis"
@@ -15827,7 +15935,7 @@ function PhotoGalleryModal({
   }, trx.photo_skip_reason)), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
     onClick: () => setEditingSkipReason(true)
-  }, "✏️ Edit")) : /*#__PURE__*/React.createElement("button", {
+  }, "\u270F\uFE0F Edit")) : /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
     onClick: () => setEditingSkipReason(true)
   }, "+ Tambah Alasan Skip")))), /*#__PURE__*/React.createElement("div", {
@@ -16026,14 +16134,14 @@ function AbsensiPage({
       marginTop: 6,
       lineHeight: 1.65
     }
-  }, "Sebelum ", toleranceStartLabel(), " tepat waktu ·", ' ', toleranceStartLabel(), "–", toleranceEndLabel(), " toleransi (jatah ", TOLERANCE_QUOTA_PER_PERIOD, "x, lebih dari itu ", fmtRp(TOLERANCE_OVER_PENALTY), "/hari) ·", ' ', "di atas ", toleranceEndLabel(), " terlambat (", fmtRp(LATE_PENALTY_PER_DAY), "/hari)"), /*#__PURE__*/React.createElement("div", {
+  }, "Sebelum ", toleranceStartLabel(), " tepat waktu \xB7", ' ', toleranceStartLabel(), "\u2013", toleranceEndLabel(), " toleransi (jatah ", TOLERANCE_QUOTA_PER_PERIOD, "x, lebih dari itu ", fmtRp(TOLERANCE_OVER_PENALTY), "/hari) \xB7", ' ', "di atas ", toleranceEndLabel(), " terlambat (", fmtRp(LATE_PENALTY_PER_DAY), "/hari)"), /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 11,
       opacity: 0.75,
       marginTop: 4,
       lineHeight: 1.6
     }
-  }, "Absen masuk wajib di area salon (maksimal ", radiusMasuk, " meter)", /*#__PURE__*/React.createElement("br", null), "Pulang 19:30 · jam pulang tidak dihitung keterlambatan dan boleh dari mana saja")), /*#__PURE__*/React.createElement("div", {
+  }, "Absen masuk wajib di area salon (maksimal ", radiusMasuk, " meter)", /*#__PURE__*/React.createElement("br", null), "Pulang 19:30 \xB7 jam pulang tidak dihitung keterlambatan dan boleh dari mana saja")), /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'flex',
       justifyContent: 'space-between',
@@ -16121,7 +16229,7 @@ function AbsensiPage({
       style: {
         color: 'var(--mauve)'
       }
-    }, " · ", branches.find(b => b.id === emp.branch_id)?.name || emp.branch_id)), st === 'belum' && /*#__PURE__*/React.createElement("div", {
+    }, " \xB7 ", branches.find(b => b.id === emp.branch_id)?.name || emp.branch_id)), st === 'belum' && /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 12,
         color: 'var(--mauve)',
@@ -16139,12 +16247,12 @@ function AbsensiPage({
         style: {
           color: 'var(--red)'
         }
-      }, " · telat ", st.lateMinutes, "m");
+      }, " \xB7 telat ", st.lateMinutes, "m");
       if (st?.status === 'toleransi') return /*#__PURE__*/React.createElement("span", {
         style: {
           color: 'var(--amber)'
         }
-      }, " · dalam toleransi");
+      }, " \xB7 dalam toleransi");
       return null;
     })()), /*#__PURE__*/React.createElement("div", {
       style: {
@@ -16166,7 +16274,7 @@ function AbsensiPage({
           style: {
             color: 'var(--mauve)'
           }
-        }, "✎ dikoreksi jadi ", st.status, r.override_reason ? ` · ${r.override_reason}` : '');
+        }, "\u270E dikoreksi jadi ", st.status, r.override_reason ? ` · ${r.override_reason}` : '');
       }
       if (st.status === 'telat') return /*#__PURE__*/React.createElement("div", {
         style: {
@@ -16374,7 +16482,7 @@ function AbsensiPage({
       marginLeft: 6,
       opacity: 0.75
     }
-  }, "· ", attendanceExemptReason(emp) || 'Dikecualikan'))))), camTarget && /*#__PURE__*/React.createElement(FaceScanCamera, {
+  }, "\xB7 ", attendanceExemptReason(emp) || 'Dikecualikan'))))), camTarget && /*#__PURE__*/React.createElement(FaceScanCamera, {
     employeeName: camTarget.employee.full_name,
     kind: camTarget.kind,
     onCancel: () => setCamTarget(null),
@@ -16711,7 +16819,7 @@ function FaceScanCamera({
       fontSize: 40,
       marginBottom: 10
     }
-  }, "📷"), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDCF7"), /*#__PURE__*/React.createElement("div", {
     style: {
       color: 'var(--red)',
       fontSize: 14,
@@ -16807,7 +16915,7 @@ function FaceScanCamera({
       fontSize: 52,
       marginBottom: 10
     }
-  }, "✓"), /*#__PURE__*/React.createElement("div", {
+  }, "\u2713"), /*#__PURE__*/React.createElement("div", {
     style: {
       color: '#fff',
       fontSize: 16,
@@ -17210,7 +17318,7 @@ function LaporanAbsensiPage({
       fontSize: 12,
       color: 'var(--muted)'
     }
-  }, fmtDate(range.from), " sampai ", fmtDate(range.to), " · ", rows.length, " catatan")), (() => {
+  }, fmtDate(range.from), " sampai ", fmtDate(range.to), " \xB7 ", rows.length, " catatan")), (() => {
     const belum = rows.filter(r => r.face_verified === false);
     if (!belum.length) return null;
     return /*#__PURE__*/React.createElement(Card, null, /*#__PURE__*/React.createElement("div", {
@@ -17219,7 +17327,7 @@ function LaporanAbsensiPage({
         fontWeight: 600,
         color: 'var(--amber)'
       }
-    }, "⚠️ ", belum.length, " absensi tanpa pemeriksaan wajah"), /*#__PURE__*/React.createElement("div", {
+    }, "\u26A0\uFE0F ", belum.length, " absensi tanpa pemeriksaan wajah"), /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 12,
         color: 'var(--muted)',
@@ -17240,7 +17348,7 @@ function LaporanAbsensiPage({
         fontSize: 11
       },
       onClick: () => showPhoto(r.clock_in_photo, `${r.employee?.full_name} · ${fmtDate(r.date)}`)
-    }, r.employee?.full_name, " · ", fmtDate(r.date)))));
+    }, r.employee?.full_name, " \xB7 ", fmtDate(r.date)))));
   })(), /*#__PURE__*/React.createElement(Card, {
     title: "Rekap per Karyawan",
     sub: "Jumlah hari hadir dan keterlambatan"
@@ -17355,7 +17463,7 @@ function LaporanAbsensiPage({
     onClick: () => showPhoto(r.clock_in_photo, `${r.employee?.full_name} · masuk`)
   }, r.face_verified === false && /*#__PURE__*/React.createElement("span", {
     title: "Pemeriksaan wajah tidak berjalan, perlu dicek manual"
-  }, "⚠️ "), "Masuk ", fmtJam(r.clock_in_at), (() => {
+  }, "\u26A0\uFE0F "), "Masuk ", fmtJam(r.clock_in_at), (() => {
     const st = getArrivalStatusOf(r);
     if (!st) return null;
     // Kalau dikoreksi, statusnya ditulis netral dengan tanda pensil
@@ -17364,18 +17472,18 @@ function LaporanAbsensiPage({
         style: {
           color: 'var(--mauve)'
         }
-      }, " · ✎ ", st.status);
+      }, " \xB7 \u270E ", st.status);
     }
     if (st.status === 'telat') return /*#__PURE__*/React.createElement("span", {
       style: {
         color: 'var(--red)'
       }
-    }, " · telat ", st.lateMinutes, "m");
+    }, " \xB7 telat ", st.lateMinutes, "m");
     if (st.status === 'toleransi') return /*#__PURE__*/React.createElement("span", {
       style: {
         color: 'var(--amber)'
       }
-    }, " · toleransi");
+    }, " \xB7 toleransi");
     return null;
   })()), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
@@ -17390,12 +17498,12 @@ function LaporanAbsensiPage({
       style: {
         color: 'var(--muted)'
       }
-    }, " · cepat ", dp.earlyMinutes, "m");
+    }, " \xB7 cepat ", dp.earlyMinutes, "m");
     return null;
   })()), canCorrect && /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
     onClick: () => bukaKoreksi(r)
-  }, "✎ Koreksi"), canDelete && /*#__PURE__*/React.createElement("button", {
+  }, "\u270E Koreksi"), canDelete && /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
     style: {
       color: 'var(--red)'
@@ -17482,7 +17590,7 @@ function LaporanAbsensiPage({
       style: {
         marginBottom: 16
       }
-    }, koreksiRow.employee?.full_name, " · ", fmtDate(koreksiRow.date)), /*#__PURE__*/React.createElement("div", {
+    }, koreksiRow.employee?.full_name, " \xB7 ", fmtDate(koreksiRow.date)), /*#__PURE__*/React.createElement("div", {
       style: {
         padding: '10px 12px',
         borderRadius: 8,
@@ -18064,7 +18172,7 @@ function HomeServicePage({
           fontWeight: 400,
           color: 'var(--mauve)'
         }
-      }, " · kamu")), /*#__PURE__*/React.createElement("div", {
+      }, " \xB7 kamu")), /*#__PURE__*/React.createElement("div", {
         style: {
           fontSize: 11,
           fontWeight: 600,
@@ -18088,7 +18196,7 @@ function HomeServicePage({
           color: 'var(--mauve)',
           textDecoration: 'none'
         }
-      }, "📍")), m.finished_at && /*#__PURE__*/React.createElement("span", null, "Selesai ", fmtJam(m.finished_at)), m.returned_at && /*#__PURE__*/React.createElement("span", null, "Sampai ", fmtJam(m.returned_at), m.return_to ? ` (${m.return_to})` : '')), belumPulang && /*#__PURE__*/React.createElement("div", {
+      }, "\uD83D\uDCCD")), m.finished_at && /*#__PURE__*/React.createElement("span", null, "Selesai ", fmtJam(m.finished_at)), m.returned_at && /*#__PURE__*/React.createElement("span", null, "Sampai ", fmtJam(m.returned_at), m.return_to ? ` (${m.return_to})` : '')), belumPulang && /*#__PURE__*/React.createElement("div", {
         style: {
           marginTop: 8,
           fontSize: 11,
@@ -18183,7 +18291,7 @@ function HomeServicePage({
         fontSize: 12,
         color: 'var(--muted)'
       }
-    }, fmtDate(job.created_at?.slice(0, 10)), " · ", job.employee?.full_name || '—', job.return_to && ` · kembali ke ${job.return_to}`)), /*#__PURE__*/React.createElement("span", {
+    }, fmtDate(job.created_at?.slice(0, 10)), " \xB7 ", job.employee?.full_name || '—', job.return_to && ` · kembali ke ${job.return_to}`)), /*#__PURE__*/React.createElement("span", {
       style: {
         fontSize: 11,
         color: info.color,
@@ -18226,7 +18334,7 @@ function HomeServicePage({
       fontSize: 34,
       marginBottom: 8
     }
-  }, "🏠"), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83C\uDFE0"), /*#__PURE__*/React.createElement("div", {
     style: {
       fontFamily: "'Cormorant Garamond', serif",
       fontSize: 22,
@@ -18259,7 +18367,7 @@ function HomeServicePage({
         return_to: 'salon'
       });
     }
-  }, "🏪 Balik ke Store"), /*#__PURE__*/React.createElement("button", {
+  }, "\uD83C\uDFEA Balik ke Store"), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-primary",
     style: {
       padding: '12px',
@@ -18272,7 +18380,7 @@ function HomeServicePage({
         return_to: 'rumah'
       });
     }
-  }, "🏠 Langsung Pulang ke Rumah"), /*#__PURE__*/React.createElement("button", {
+  }, "\uD83C\uDFE0 Langsung Pulang ke Rumah"), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost",
     onClick: () => setReturnAsk(null)
   }, "Batal")))), addMemberJob && /*#__PURE__*/React.createElement(HomeServiceAddMemberModal, {
@@ -18406,7 +18514,7 @@ function HomeServiceFormModal({
     })
   }, /*#__PURE__*/React.createElement("option", {
     value: ""
-  }, "— pilih cabang —"), branches.map(b => /*#__PURE__*/React.createElement("option", {
+  }, "\u2014 pilih cabang \u2014"), branches.map(b => /*#__PURE__*/React.createElement("option", {
     key: b.id,
     value: b.id
   }, b.name)))), /*#__PURE__*/React.createElement(Field, {
@@ -18463,7 +18571,7 @@ function HomeServiceFormModal({
         color: 'var(--muted)',
         fontSize: 11
       }
-    }, " · ", emp.job_title)));
+    }, " \xB7 ", emp.job_title)));
   })), form.employee_ids.length > 1 && /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 11,
@@ -18641,7 +18749,7 @@ function HomeServiceAddMemberModal({
         color: 'var(--muted)',
         fontSize: 11
       }
-    }, " · ", emp.job_title)));
+    }, " \xB7 ", emp.job_title)));
   })), /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'flex',
@@ -18771,7 +18879,7 @@ function HomeServiceDetailModal({
   }, fmtTgl(job.created_at))), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-ghost btn-sm",
     onClick: onClose
-  }, "✕")), /*#__PURE__*/React.createElement("div", {
+  }, "\u2715")), /*#__PURE__*/React.createElement("div", {
     style: {
       marginTop: 10,
       display: 'flex',
@@ -18820,7 +18928,7 @@ function HomeServiceDetailModal({
       color: 'var(--mauve)',
       textDecoration: 'none'
     }
-  }, job.client_phone, " · chat WhatsApp")), job.client_address && /*#__PURE__*/React.createElement("div", {
+  }, job.client_phone, " \xB7 chat WhatsApp")), job.client_address && /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 13,
       color: 'var(--plum)',
@@ -18949,7 +19057,7 @@ function HomeServiceDetailModal({
         textDecoration: 'none',
         fontWeight: 500
       }
-    }, "📍 Buka lokasi di Maps") : /*#__PURE__*/React.createElement("div", {
+    }, "\uD83D\uDCCD Buka lokasi di Maps") : /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 11,
         color: 'var(--amber)',
@@ -19251,6 +19359,10 @@ function App() {
   }, {
     id: 'audit',
     label: 'Audit Log'
+  }, {
+    id: 'simulasi',
+    label: 'Simulasi',
+    href: './simulasi.html'
   }];
   const branchAdminTabs = [{
     id: 'dashboard',
@@ -19282,6 +19394,10 @@ function App() {
   }, {
     id: 'employees',
     label: 'Karyawan'
+  }, {
+    id: 'simulasi',
+    label: 'Simulasi',
+    href: './simulasi.html'
   }];
   const employeeTabs = [{
     id: 'dashboard',
@@ -19304,6 +19420,10 @@ function App() {
   }, {
     id: 'myTransactions',
     label: 'Transaksi Saya'
+  }, {
+    id: 'simulasi',
+    label: 'Simulasi',
+    href: './simulasi.html'
   }];
   let tabs;
   if (profile.role === 'super_admin') tabs = superTabs;else if (profile.role === 'branch_admin') tabs = branchAdminTabs;else tabs = employeeTabs;

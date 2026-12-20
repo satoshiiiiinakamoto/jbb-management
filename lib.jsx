@@ -4234,27 +4234,93 @@ function departureToleranceLabel() {
   return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
 }
 
-// Ambil lokasi perangkat. TIDAK PERNAH menggagalkan absensi:
-// kalau izin ditolak, sinyal lemah, atau kelamaan, hasilnya null.
-function getDeviceLocation(timeoutMs = 8000) {
+// Sekali pembacaan posisi. Hasilnya selalu objek, tidak pernah melempar error.
+//   { ok: true, lat, lng, accuracy }
+//   { ok: false, reason: 'ditolak' | 'tidak-tersedia' | 'kelamaan' | 'tidak-didukung' }
+//
+// Sebab kegagalan sengaja dibawa keluar. Versi lama mengembalikan null untuk
+// semua kasus, sehingga karyawan yang izinnya sudah benar tapi sinyal GPS-nya
+// lemah tetap disuruh mengutak-atik pengaturan izin yang sebenarnya sudah betul.
+function readPositionOnce({ highAccuracy, timeoutMs, maxAgeMs }) {
   return new Promise(resolve => {
-    if (!navigator.geolocation) return resolve(null);
+    if (!navigator.geolocation) return resolve({ ok: false, reason: 'tidak-didukung' });
     let settled = false;
     const finish = val => { if (!settled) { settled = true; resolve(val); } };
-    const timer = setTimeout(() => finish(null), timeoutMs + 500);
+    // Jaring pengaman. Di iOS Safari getCurrentPosition kadang tidak pernah
+    // memanggil callback mana pun, jadi timer sendiri tetap diperlukan.
+    const timer = setTimeout(() => finish({ ok: false, reason: 'kelamaan' }), timeoutMs + 1500);
     navigator.geolocation.getCurrentPosition(
       pos => {
         clearTimeout(timer);
         finish({
+          ok: true,
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
           accuracy: pos.coords.accuracy != null ? Math.round(pos.coords.accuracy) : null,
         });
       },
-      () => { clearTimeout(timer); finish(null); },
-      { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 30000 }
+      err => {
+        clearTimeout(timer);
+        const code = err && err.code;
+        const reason = code === 1 ? 'ditolak'
+          : code === 3 ? 'kelamaan'
+          : 'tidak-tersedia';
+        finish({ ok: false, reason });
+      },
+      { enableHighAccuracy: highAccuracy, timeout: timeoutMs, maximumAge: maxAgeMs }
     );
   });
+}
+
+// Baca posisi dengan dua tahap.
+//   Tahap 1 presisi (GPS). Di dalam ruko kunci GPS pertama bisa 15 sampai 30
+//   detik, jadi diberi 20 detik. Versi lama cuma 8 detik, dan itu penyebab
+//   utama absen gagal padahal izinnya sudah benar.
+//   Tahap 2 kasar (jaringan dan wifi). Jauh lebih cepat di dalam ruangan,
+//   akurasinya lebih longgar. Hanya dipakai kalau tahap 1 gagal.
+// Kalau izinnya yang ditolak, tahap 2 tidak dijalankan karena pasti gagal juga.
+async function getDeviceLocationDetailed() {
+  const presisi = await readPositionOnce({ highAccuracy: true, timeoutMs: 20000, maxAgeMs: 0 });
+  if (presisi.ok) return { ...presisi, mode: 'presisi' };
+  if (presisi.reason === 'ditolak' || presisi.reason === 'tidak-didukung') return presisi;
+
+  const kasar = await readPositionOnce({ highAccuracy: false, timeoutMs: 10000, maxAgeMs: 120000 });
+  if (kasar.ok) return { ...kasar, mode: 'kasar' };
+  // Sebab dari tahap 1 yang dilaporkan, karena itu yang paling menggambarkan
+  // keadaan sebenarnya (GPS tidak dapat sinyal).
+  return presisi;
+}
+
+// Kalimat untuk karyawan, disesuaikan dengan sebab kegagalannya.
+function pesanGagalLokasi(hasil) {
+  if (hasil.reason === 'ditolak') {
+    return 'Absen ditolak: izin lokasi untuk SITUS INI diblokir di browser. ' +
+      'Di Safari, tap ikon di sebelah kiri kolom alamat, pilih Pengaturan Situs Web, ' +
+      'lalu ubah Lokasi menjadi Izinkan. Setelah itu muat ulang halaman ini.';
+  }
+  if (hasil.reason === 'tidak-didukung') {
+    return 'Absen ditolak: browser ini tidak mendukung pembacaan lokasi. ' +
+      'Coba buka lewat Safari atau Chrome versi terbaru.';
+  }
+  if (hasil.reason === 'tidak-tersedia') {
+    return 'Absen ditolak: HP tidak bisa membaca posisi saat ini. ' +
+      'Pastikan Layanan Lokasi menyala di pengaturan HP, matikan Mode Daya Rendah, ' +
+      'lalu coba lagi.';
+  }
+  return 'Absen ditolak: sinyal GPS belum dapat posisi setelah 30 detik. ' +
+    'Ini biasanya karena berada di dalam ruangan tertutup. ' +
+    'Coba berdiri dekat jendela atau di depan pintu salon, tunggu sebentar, lalu tap lagi. ' +
+    'Kalau tetap gagal, minta admin mencatatkan absen kamu secara manual.';
+}
+
+// Ambil lokasi perangkat. TIDAK PERNAH menggagalkan absensi:
+// kalau izin ditolak, sinyal lemah, atau kelamaan, hasilnya null.
+// Dipakai di tempat yang cuma butuh koordinat seperti absen pulang dan
+// pelacakan home service.
+async function getDeviceLocation() {
+  const hasil = await getDeviceLocationDetailed();
+  if (!hasil.ok) return null;
+  return { lat: hasil.lat, lng: hasil.lng, accuracy: hasil.accuracy };
 }
 
 // Jarak antara dua titik koordinat dalam meter (rumus haversine)
@@ -4345,13 +4411,9 @@ async function distanceFromBranch(branchId, loc) {
 // atau posisinya jauh dari cabang. Dipakai sebelum foto diupload supaya
 // tidak ada foto nyangkut kalau absennya ditolak.
 async function requireLocationAtBranch(branchId) {
-  const loc = await getDeviceLocation();
-  if (!loc) {
-    throw new Error(
-      'Lokasi tidak terbaca. Aktifkan izin lokasi untuk aplikasi ini di pengaturan HP, ' +
-      'pastikan GPS menyala, lalu coba lagi. Absen wajib dilakukan di salon.'
-    );
-  }
+  const hasil = await getDeviceLocationDetailed();
+  if (!hasil.ok) throw new Error(pesanGagalLokasi(hasil));
+  const loc = { lat: hasil.lat, lng: hasil.lng, accuracy: hasil.accuracy };
 
   const geo = await getBranchGeo(branchId);
   // Cabang belum punya titik lokasi: lokasi tetap dicatat, tapi tidak bisa diperiksa
@@ -4367,10 +4429,16 @@ async function requireLocationAtBranch(branchId) {
     const jarak = distance >= 1000
       ? `${(distance / 1000).toFixed(1)} km`
       : `${Math.round(distance)} meter`;
+    // Akurasi ikut disebut. Kalau angkanya besar (misal 500 meter), berarti
+    // posisinya memang kasar dan jaraknya belum tentu benar. Ini yang membedakan
+    // "memang jauh" dengan "GPS meleset".
+    const akurasi = loc.accuracy != null ? ` Akurasi GPS saat ini sekitar ${loc.accuracy} meter.` : '';
+    const saran = hasil.mode === 'kasar'
+      ? ' Posisi dibaca dari jaringan, bukan GPS, jadi bisa meleset jauh. Coba dekat jendela lalu tap lagi.'
+      : ' Kalau kamu memang sudah di salon, tunggu sinyal GPS membaik lalu coba lagi.';
     throw new Error(
       `Absen masuk ditolak. Kamu terdeteksi ${jarak} dari ${geo.name || 'salon'}, ` +
-      `sedangkan batasnya ${radius} meter. Absen masuk hanya bisa dilakukan di area salon. ` +
-      `Kalau kamu memang sudah di salon, tunggu sinyal GPS membaik lalu coba lagi.`
+      `sedangkan batasnya ${radius} meter.${akurasi}${saran}`
     );
   }
   return { loc, distance };
@@ -4950,7 +5018,8 @@ Object.assign(window, {
   getDepartureStatus, departureToleranceLabel, EARLY_LEAVE_TOLERANCE_MINUTES,
   TOLERANCE_QUOTA_PER_PERIOD, LATE_PENALTY_PER_DAY,
   cleanupOldAttendancePhotos, countOldAttendancePhotos,
-  getDeviceLocation, mapsLinkFor, distanceMeters, getBranchGeo, distanceFromBranch,
+  getDeviceLocation, getDeviceLocationDetailed, pesanGagalLokasi,
+  mapsLinkFor, distanceMeters, getBranchGeo, distanceFromBranch,
   getArrivalStatusOf, saveAttendanceCorrection, createManualAttendance,
   requireLocationAtBranch,
   listHomeServiceJobs, createHomeServiceJob, advanceHomeServiceJob, cancelHomeServiceJob,

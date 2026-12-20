@@ -68,13 +68,29 @@ function TopNav({ profile, page, setPage, tabs, currentBranchId, setCurrentBranc
 
         <div className={'topnav-tabs' + (mobileMenuOpen ? ' mobile-open' : '')}>
           {tabs.map(t => (
-            <button
-              key={t.id}
-              className={'topnav-tab' + (page === t.id ? ' active' : '')}
-              onClick={() => handleTabClick(t.id)}
-            >
-              {t.label}
-            </button>
+            /* tab ber-href menunjuk halaman terpisah di luar aplikasi utama
+               (misalnya simulasi.html), dibuka di tab baru supaya aplikasi
+               ini tidak ikut dimuat ulang */
+            t.href ? (
+              <a
+                key={t.id}
+                className="topnav-tab"
+                href={t.href}
+                target="_blank"
+                rel="noopener"
+                style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+              >
+                {t.label}
+              </a>
+            ) : (
+              <button
+                key={t.id}
+                className={'topnav-tab' + (page === t.id ? ' active' : '')}
+                onClick={() => handleTabClick(t.id)}
+              >
+                {t.label}
+              </button>
+            )
           ))}
         </div>
 
